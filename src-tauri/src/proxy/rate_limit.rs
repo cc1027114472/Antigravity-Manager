@@ -528,12 +528,12 @@ impl HumanizedPacer {
             entry.hourly_output_tokens += output_tokens;
             entry.daily_output_tokens += output_tokens;
 
-            // 软上限熔断检查：
-            // 单账号小时 Output Tokens > 120,000 或 当日 Output Tokens > 650,000 时，进入疲劳休眠 20 分钟
+            // 软上限熔断检查（仅检查 1 小时窗口，24h 累计仅用于选号排序，不触发锁号）：
+            // 单账号小时 Output Tokens > 120,000 时，进入疲劳休眠 20 分钟
             const HOURLY_TOKEN_LIMIT: u64 = 120_000;
             const DAILY_TOKEN_LIMIT: u64 = 650_000;
 
-            if entry.hourly_output_tokens >= HOURLY_TOKEN_LIMIT || entry.daily_output_tokens >= DAILY_TOKEN_LIMIT {
+            if entry.hourly_output_tokens >= HOURLY_TOKEN_LIMIT {
                 if entry.fatigue_until.is_none() {
                     let cooldown_secs = 1200; // 冷却 20 分钟，让其他空闲账号接力
                     entry.fatigue_until = Some(now + Duration::from_secs(cooldown_secs));

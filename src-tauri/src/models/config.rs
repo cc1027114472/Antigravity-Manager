@@ -211,6 +211,10 @@ fn default_model_multipliers() -> HashMap<String, f64> {
     m.insert("gemini-3.6-flash".into(), 0.15);
     m.insert("gemini-3.8-flash-medium".into(), 0.15);
     m.insert("gemini-3.8-flash-high".into(), 0.15);
+    m.insert("gemini-4-hydrogen-sonar".into(), 0.25);
+    m.insert("gemini-4-hydrogen".into(), 0.25);
+    m.insert("gemini-4-argon".into(), 0.25);
+    m.insert("gemini-4-neon".into(), 0.25);
     m.insert("gemini-3.1-pro-high".into(), 1.0);
     m.insert("gemini-3.1-pro-low".into(), 1.0);
     m.insert("gemini-3.1-pro-preview".into(), 1.0);
@@ -222,7 +226,7 @@ fn default_model_multipliers() -> HashMap<String, f64> {
     m.insert("claude-sonnet-4-6-thinking".into(), 3.0);
     m.insert("claude-opus-4-6-thinking".into(), 8.0);
     m.insert("gpt-oss-120b".into(), 1.5);
-    m.insert("default_fallback".into(), 3.0);
+    m.insert("default_fallback".into(), 1.0);
     m
 }
 
@@ -237,12 +241,32 @@ fn default_family_multipliers() -> Vec<FamilyMultiplier> {
             multiplier: 0.25,
         },
         FamilyMultiplier {
+            keyword: "hydrogen".into(),
+            multiplier: 0.25,
+        },
+        FamilyMultiplier {
+            keyword: "argon".into(),
+            multiplier: 0.25,
+        },
+        FamilyMultiplier {
+            keyword: "neon".into(),
+            multiplier: 0.25,
+        },
+        FamilyMultiplier {
+            keyword: "sonar".into(),
+            multiplier: 0.25,
+        },
+        FamilyMultiplier {
             keyword: "image".into(),
             multiplier: 2.0,
         },
         FamilyMultiplier {
             keyword: "pro".into(),
             multiplier: 1.0,
+        },
+        FamilyMultiplier {
+            keyword: "gemini".into(),
+            multiplier: 0.5,
         },
         FamilyMultiplier {
             keyword: "sonnet".into(),
@@ -299,7 +323,7 @@ impl QuotaLedgerConfig {
         self.model_multipliers
             .get("default_fallback")
             .copied()
-            .unwrap_or(3.0)
+            .unwrap_or(1.0)
     }
 
     /// Compute raw ΔCU (floating point) for a request without burn/thresholding.

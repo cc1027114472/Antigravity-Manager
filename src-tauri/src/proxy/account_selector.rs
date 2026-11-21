@@ -650,20 +650,17 @@ impl AccountSelector {
         let effective_daily = rolling_daily + in_flight;
 
         let hourly_exceeded = effective_hourly >= jitter_cap.hourly_limit;
-        let daily_exceeded = effective_daily >= jitter_cap.daily_limit;
         let input_exceeded = rolling_input >= jitter_cap.hourly_input_limit;
         let requests_exceeded = rolling_requests >= jitter_cap.hourly_request_limit;
 
-        if !hourly_exceeded && !daily_exceeded && !input_exceeded && !requests_exceeded {
+        // 仅依据 1 小时高频窗口（Output / Input / Requests）触发避峰休眠；
+        // 24 小时滑动累计 (effective_daily) 仅用于 select_least_used 负载均衡排序，不触发锁号，避免 24h 窗口未滑出时唤醒后接 1 单即连环休眠。
+        if !hourly_exceeded && !input_exceeded && !requests_exceeded {
             return None;
         }
 
-        let reason = if hourly_exceeded && daily_exceeded {
-            FatigueReason::BothLimitsExceeded
-        } else if hourly_exceeded {
+        let reason = if hourly_exceeded {
             FatigueReason::HourlyOutputLimitExceeded
-        } else if daily_exceeded {
-            FatigueReason::DailyOutputLimitExceeded
         } else if input_exceeded {
             FatigueReason::HourlyInputLimitExceeded
         } else {
@@ -937,14 +934,12 @@ impl AccountSelector {
                     return false;
                 }
 
-                // 检查实时水位 + 在途预占是否已饱和（即时阻断流式并发穿透）
+                // 检查 1 小时实时水位 + 在途预占是否已饱和（即时阻断流式并发穿透）
                 let jitter_cap = self.get_or_init_jitter_cap(c.account_id(), now);
-                let (rolling_hourly, rolling_daily) = self.get_rolling_usage(c.account_id(), now);
+                let (rolling_hourly, _rolling_daily) = self.get_rolling_usage(c.account_id(), now);
                 let in_flight = self.get_in_flight_reserved(c.account_id());
 
-                if (rolling_hourly + in_flight) >= jitter_cap.hourly_limit
-                    || (rolling_daily + in_flight) >= jitter_cap.daily_limit
-                {
+                if (rolling_hourly + in_flight) >= jitter_cap.hourly_limit {
                     // 立即触发休眠并排除
                     let _ = self.check_and_update_fatigue(c.account_id(), c.email(), now);
                     fatigued_count += 1;

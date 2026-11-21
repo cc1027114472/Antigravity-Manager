@@ -650,8 +650,10 @@ mod tests {
         assert!((cfg.resolve_model_multiplier("gemini-3-flash") - 0.25).abs() < 1e-9);
         assert!((cfg.resolve_model_multiplier("claude-sonnet-4-6-thinking") - 3.0).abs() < 1e-9);
         // Family: sonnet via keyword when not exact... wait exact exists for thinking.
-        // Unknown model → fallback 3.0
-        assert!((cfg.resolve_model_multiplier("some-unknown-model-xyz") - 3.0).abs() < 1e-9);
+        assert!((cfg.resolve_model_multiplier("gemini-4-hydrogen-sonar") - 0.25).abs() < 1e-9);
+        assert!((cfg.resolve_model_multiplier("gemini-4-custom") - 0.5).abs() < 1e-9);
+        // Unknown model → fallback 1.0
+        assert!((cfg.resolve_model_multiplier("some-unknown-model-xyz") - 1.0).abs() < 1e-9);
         // Family flash-lite before flash
         assert!((cfg.resolve_model_multiplier("gemini-custom-flash-lite") - 0.1).abs() < 1e-9);
         // Prefix strip
