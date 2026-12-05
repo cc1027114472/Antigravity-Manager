@@ -260,10 +260,25 @@ pub fn wrap_request_v2(
                                 .cloned();
                             obj.remove("thought_signature");
                             if let Some(sig) = sig_opt {
-                                if obj.get("thoughtSignature").is_none() {
-                                    obj.insert("thoughtSignature".to_string(), sig);
+                                let normalized_sig = match sig.as_str() {
+                                    Some(crate::proxy::mappers::common_utils::RAW_SKIP_THOUGHT_SIGNATURE_VALIDATOR) => {
+                                        if final_model_name.to_lowercase().contains("claude") {
+                                            None
+                                        } else {
+                                            Some(json!(crate::proxy::mappers::common_utils::SKIP_THOUGHT_SIGNATURE_VALIDATOR))
+                                        }
+                                    }
+                                    _ => Some(sig),
+                                };
+                                match normalized_sig {
+                                    Some(s) => {
+                                        obj.insert("thoughtSignature".to_string(), s);
+                                        turn_has_fc_sig = true;
+                                    }
+                                    None => {
+                                        obj.remove("thoughtSignature");
+                                    }
                                 }
-                                turn_has_fc_sig = true;
                             } else if !turn_has_fc_sig {
                                 if let Some(s_id) = session_id {
                                     if let Some(sig) = crate::proxy::SignatureCache::global()

@@ -1,7 +1,135 @@
-use crate::proxy::mappers::claude::models::{ClaudeRequest, MessageContent};
+use crate::proxy::mappers::claude::models::{ClaudeRequest, ContentBlock, MessageContent};
 use crate::proxy::mappers::openai::models::{OpenAIContent, OpenAIRequest};
+use lru::LruCache;
+use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::num::NonZeroUsize;
+use std::sync::OnceLock;
+
+/// 全局有界 LRU：`tool_call_id -> canonical_session_id`
+/// 用于客户端触发上下文自动压缩（`<compacted-summary>` 改写 `contents[0]`）时，
+/// 凭借保留下来的历史 `functionCall.id` / `tool_use.id` 无缝继承原会话指纹，防止中途换号触发 403。
+const TOOL_SESSION_MAP_CAP: usize = 10_000;
+const MIN_UNIQUE_TOOL_ID_LEN: usize = 12;
+
+fn tool_session_map() -> &'static Mutex<LruCache<String, String>> {
+    static MAP: OnceLock<Mutex<LruCache<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(TOOL_SESSION_MAP_CAP).unwrap())))
+}
+
+fn resolve_or_register_session_via_tool_ids(raw_sid: String, tool_ids: &[String]) -> String {
+    if tool_ids.is_empty() {
+        return raw_sid;
+    }
+
+    let mut map = tool_session_map().lock();
+    // 优先反查任意一个高熵 tool_call_id 是否已归属于旧会话（例如刚刚发生上下文压缩）
+    let mut canonical_sid: Option<String> = None;
+    for tid in tool_ids {
+        if tid.len() < MIN_UNIQUE_TOOL_ID_LEN {
+            continue;
+        }
+        if let Some(existing) = map.get(tid) {
+            canonical_sid = Some(existing.clone());
+            break;
+        }
+    }
+
+    let resolved = match canonical_sid {
+        Some(prev_sid) => {
+            if prev_sid != raw_sid {
+                tracing::info!(
+                    "[SessionManager] Inherited session_id {} (replacing {}) via overlapping tool_call_id across context compaction",
+                    prev_sid,
+                    raw_sid
+                );
+            }
+            prev_sid
+        }
+        None => raw_sid,
+    };
+
+    for tid in tool_ids {
+        if tid.len() >= MIN_UNIQUE_TOOL_ID_LEN {
+            map.put(tid.clone(), resolved.clone());
+        }
+    }
+
+    resolved
+}
+
+fn extract_claude_tool_call_ids(request: &ClaudeRequest) -> Vec<String> {
+    let mut ids = Vec::new();
+    for msg in &request.messages {
+        if let MessageContent::Array(blocks) = &msg.content {
+            for block in blocks {
+                match block {
+                    ContentBlock::ToolUse { id, .. } if id.len() >= MIN_UNIQUE_TOOL_ID_LEN => {
+                        ids.push(id.clone());
+                    }
+                    ContentBlock::ToolResult { tool_use_id, .. }
+                        if tool_use_id.len() >= MIN_UNIQUE_TOOL_ID_LEN =>
+                    {
+                        ids.push(tool_use_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn extract_openai_tool_call_ids(request: &OpenAIRequest) -> Vec<String> {
+    let mut ids = Vec::new();
+    for msg in &request.messages {
+        if let Some(tcs) = &msg.tool_calls {
+            for tc in tcs {
+                if tc.id.len() >= MIN_UNIQUE_TOOL_ID_LEN {
+                    ids.push(tc.id.clone());
+                }
+            }
+        }
+        if let Some(tcid) = &msg.tool_call_id {
+            if tcid.len() >= MIN_UNIQUE_TOOL_ID_LEN {
+                ids.push(tcid.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn extract_gemini_tool_call_ids(request: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(contents) = request.get("contents").and_then(|v| v.as_array()) {
+        for content in contents {
+            if let Some(parts) = content.get("parts").and_then(|v| v.as_array()) {
+                for part in parts {
+                    if let Some(id) = part
+                        .get("functionCall")
+                        .and_then(|fc| fc.get("id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if id.len() >= MIN_UNIQUE_TOOL_ID_LEN {
+                            ids.push(id.to_string());
+                        }
+                    }
+                    if let Some(id) = part
+                        .get("functionResponse")
+                        .and_then(|fr| fr.get("id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if id.len() >= MIN_UNIQUE_TOOL_ID_LEN {
+                            ids.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
 
 /// 会话管理器工具
 pub struct SessionManager;
@@ -72,7 +200,9 @@ impl SessionManager {
         }
 
         let hash = format!("{:x}", hasher.finalize());
-        let sid = format!("sid-{}", &hash[..16]);
+        let raw_sid = format!("sid-{}", &hash[..16]);
+        let tool_ids = extract_claude_tool_call_ids(request);
+        let sid = resolve_or_register_session_via_tool_ids(raw_sid, &tool_ids);
 
         tracing::debug!(
             "[SessionManager] Generated session_id: {} (content_found: {}, model: {})",
@@ -108,7 +238,10 @@ impl SessionManager {
                 };
 
                 let clean_text = text.trim();
-                if clean_text.len() > 10 && !clean_text.contains("<system-reminder>") {
+                if !clean_text.is_empty()
+                    && !clean_text.contains("<system-reminder>")
+                    && !clean_text.contains("[System")
+                {
                     hasher.update(clean_text.as_bytes());
                     content_found = true;
                     break;
@@ -123,7 +256,9 @@ impl SessionManager {
         }
 
         let hash = format!("{:x}", hasher.finalize());
-        let sid = format!("sid-{}", &hash[..16]);
+        let raw_sid = format!("sid-{}", &hash[..16]);
+        let tool_ids = extract_openai_tool_call_ids(request);
+        let sid = resolve_or_register_session_via_tool_ids(raw_sid, &tool_ids);
         tracing::debug!("[SessionManager-OpenAI] Generated fingerprint: {}", sid);
         sid
     }
@@ -149,7 +284,10 @@ impl SessionManager {
 
                     let combined_text = text_parts.join(" ");
                     let clean_text = combined_text.trim();
-                    if clean_text.len() > 10 && !clean_text.contains("<system-reminder>") {
+                    if !clean_text.is_empty()
+                        && !clean_text.contains("<system-reminder>")
+                        && !clean_text.contains("[System")
+                    {
                         hasher.update(clean_text.as_bytes());
                         content_found = true;
                         break;
@@ -159,13 +297,65 @@ impl SessionManager {
         }
 
         if !content_found {
-            // 兜底：对整个 Body 的首个 user part 进行摘要
+            // 兜底：对整个 Body 进行摘要
             hasher.update(request.to_string().as_bytes());
         }
 
         let hash = format!("{:x}", hasher.finalize());
-        let sid = format!("sid-{}", &hash[..16]);
+        let raw_sid = format!("sid-{}", &hash[..16]);
+        let tool_ids = extract_gemini_tool_call_ids(request);
+        let sid = resolve_or_register_session_via_tool_ids(raw_sid, &tool_ids);
         tracing::debug!("[SessionManager-Gemini] Generated fingerprint: {}", sid);
         sid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_gemini_short_first_turn_and_compaction_inherit_session_id() {
+        // 1. 短首句（如 "你好" 仅 6 字节）必须在多轮中保持 session_id 稳定不漂移
+        let req_short_t1 = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "你好" }] }
+            ]
+        });
+        let req_short_t2 = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "你好" }] },
+                { "role": "model", "parts": [{ "text": "你好！有什么可以帮你？" }] },
+                { "role": "user", "parts": [{ "text": "继续" }] }
+            ]
+        });
+        let sid1 = SessionManager::extract_gemini_session_id(&req_short_t1, "gemini-4-hydrogen-medium");
+        let sid2 = SessionManager::extract_gemini_session_id(&req_short_t2, "gemini-4-hydrogen-medium");
+        assert_eq!(sid1, sid2, "short first turn ('你好') must anchor a stable session_id");
+
+        // 2. 模拟客户端触发 <compacted-summary> 上下文压缩改写 contents[0]，
+        //    但保留了压缩前的 functionCall.id -> 必须继承原 session_id 不换号！
+        let shared_call_id = "call_18359828511850179871";
+        let req_before_compact = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Original checkpoint summary version 1 with long context" }] },
+                { "role": "model", "parts": [{ "functionCall": { "id": shared_call_id, "name": "run_code", "args": {} } }] },
+                { "role": "user", "parts": [{ "functionResponse": { "id": shared_call_id, "name": "run_code", "response": { "output": "ok" } } }] }
+            ]
+        });
+        let req_after_compact = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Rewritten compacted checkpoint summary version 2 completely different text" }] },
+                { "role": "model", "parts": [{ "functionCall": { "id": shared_call_id, "name": "run_code", "args": {} } }] },
+                { "role": "user", "parts": [{ "functionResponse": { "id": shared_call_id, "name": "run_code", "response": { "output": "ok" } } }] }
+            ]
+        });
+        let sid_before = SessionManager::extract_gemini_session_id(&req_before_compact, "gemini-4-hydrogen-sonar");
+        let sid_after = SessionManager::extract_gemini_session_id(&req_after_compact, "gemini-4-hydrogen-sonar");
+        assert_eq!(
+            sid_before, sid_after,
+            "compacted conversation sharing historical functionCall.id must inherit original session_id"
+        );
     }
 }

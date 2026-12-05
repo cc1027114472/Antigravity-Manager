@@ -44,6 +44,66 @@ pub fn merge_system_instruction_chunks<S: AsRef<str>>(chunks: &[S]) -> Option<St
 pub const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str =
     "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 
+/// Raw ASCII sentinel sometimes sent by third-party Gemini/OpenCode clients after compaction.
+/// Official v1internal expects Protobuf-JSON Base64 (`SKIP_THOUGHT_SIGNATURE_VALIDATOR`).
+pub const RAW_SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
+
+/// 将客户端传入的非法明文 `"skip_thought_signature_validator"` 归一化为官方抓包中的标准 Base64
+/// `"c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="`（Claude 模型则直接剥离不发送哨兵）。
+/// 正常 Base64 签名 0 字节改动。
+pub fn normalize_raw_skip_thought_signatures(
+    v1internal_body: &mut Value,
+    mapped_model: &str,
+) -> usize {
+    let is_claude = mapped_model.to_lowercase().contains("claude");
+    let mut normalized = 0usize;
+
+    let Some(contents) = v1internal_body
+        .get_mut("request")
+        .and_then(|r| r.get_mut("contents"))
+        .and_then(|c| c.as_array_mut())
+    else {
+        return 0;
+    };
+
+    for content in contents.iter_mut() {
+        let Some(parts) = content.get_mut("parts").and_then(|p| p.as_array_mut()) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            let Some(obj) = part.as_object_mut() else {
+                continue;
+            };
+            let is_raw_sentinel = obj
+                .get("thoughtSignature")
+                .and_then(|v| v.as_str())
+                .map(|s| s == RAW_SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+                .unwrap_or(false);
+            if is_raw_sentinel {
+                if is_claude || !obj.contains_key("functionCall") {
+                    obj.remove("thoughtSignature");
+                } else {
+                    obj.insert(
+                        "thoughtSignature".to_string(),
+                        json!(SKIP_THOUGHT_SIGNATURE_VALIDATOR),
+                    );
+                }
+                normalized += 1;
+            }
+        }
+    }
+
+    if normalized > 0 {
+        tracing::info!(
+            "🔧 [SignatureNormalizer] Normalized {} raw ASCII skip_thought_signature_validator field(s) to official Base64 sentinel (model: {})",
+            normalized,
+            mapped_model
+        );
+    }
+
+    normalized
+}
+
 /// 被迫跨号接力时的外号 `thoughtSignature` 精准脱敏：
 /// - 同号正常对话（未发生跨号切换）：直接返回 0，**绝不改动请求体中任何一个字节**，保持与官方抓包 100% 一致；
 /// - 仅当 `session_id` 确认从旧账号切换至新账号 `current_account_id` 后：
@@ -58,14 +118,17 @@ pub fn sanitize_foreign_account_signatures(
     current_account_id: &str,
     mapped_model: &str,
 ) -> usize {
+    // 无论是否跨号，先将第三方客户端传入的明文 "skip_thought_signature_validator" 归一化为官方 Base64 哨兵
+    let normalized_raw = normalize_raw_skip_thought_signatures(v1internal_body, mapped_model);
+
     if session_id.is_empty() || current_account_id.is_empty() {
-        return 0;
+        return normalized_raw;
     }
 
     let sig_cache = crate::proxy::SignatureCache::global();
     let switched = sig_cache.record_session_account(session_id, current_account_id);
     if !switched {
-        return 0;
+        return normalized_raw;
     }
 
     let is_claude = mapped_model.to_lowercase().contains("claude");
@@ -1759,7 +1822,9 @@ pub fn parse_markdown_images_to_parts(text: &str) -> Vec<Value> {
 /// Re-encode decoded Claude thought signatures (`CAQS...`) back to the outer
 /// Base64 wire format (`Q0FR...`) expected by upstream `v1internal`.
 pub fn ensure_upstream_thought_signature(sig: &str) -> String {
-    if sig.starts_with("CAQS") {
+    if sig == RAW_SKIP_THOUGHT_SIGNATURE_VALIDATOR {
+        SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_string()
+    } else if sig.starts_with("CAQS") {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(sig.as_bytes())
     } else {
@@ -1959,5 +2024,47 @@ mod extract_text_tests {
         let c_parts = &body_claude_switched["request"]["contents"][0]["parts"];
         assert!(c_parts[0].get("thought").is_none());
         assert!(c_parts[1].get("thoughtSignature").is_none(), "Claude must not get Gemini sentinel");
+    }
+
+    #[test]
+    fn test_normalize_raw_ascii_skip_thought_signature_validator() {
+        // 即使同号未切换，明文 "skip_thought_signature_validator" 也必须归一化为官方 Base64
+        let mut gemini_body = json!({
+            "request": {
+                "contents": [{
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": { "name": "run_code", "args": {} },
+                        "thoughtSignature": RAW_SKIP_THOUGHT_SIGNATURE_VALIDATOR
+                    }]
+                }]
+            }
+        });
+        assert_eq!(
+            sanitize_foreign_account_signatures(&mut gemini_body, "sid-same-acc-raw-sentinel", "acc-1", "gemini-4-hydrogen-sonar"),
+            1
+        );
+        assert_eq!(
+            gemini_body["request"]["contents"][0]["parts"][0]["thoughtSignature"].as_str(),
+            Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+        );
+
+        // Claude 模型必须直接剥离明文哨兵
+        let mut claude_body = json!({
+            "request": {
+                "contents": [{
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": { "name": "bash", "args": {} },
+                        "thoughtSignature": RAW_SKIP_THOUGHT_SIGNATURE_VALIDATOR
+                    }]
+                }]
+            }
+        });
+        assert_eq!(
+            normalize_raw_skip_thought_signatures(&mut claude_body, "claude-sonnet-4-6"),
+            1
+        );
+        assert!(claude_body["request"]["contents"][0]["parts"][0].get("thoughtSignature").is_none());
     }
 }
