@@ -4,18 +4,90 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// 全局有界 LRU：`tool_call_id -> canonical_session_id`
-/// 用于客户端触发上下文自动压缩（`<compacted-summary>` 改写 `contents[0]`）时，
+/// 全局有界 LRU：`tool_call_id -> (canonical_session_id, updated_ts)`
+/// 用于客户端触发上下文自动压缩（`<compacted-summary>` 改写 `contents[0]`）或容器重启后，
 /// 凭借保留下来的历史 `functionCall.id` / `tool_use.id` 无缝继承原会话指纹，防止中途换号触发 403。
 const TOOL_SESSION_MAP_CAP: usize = 10_000;
+const TOOL_SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 const MIN_UNIQUE_TOOL_ID_LEN: usize = 12;
 
-fn tool_session_map() -> &'static Mutex<LruCache<String, String>> {
-    static MAP: OnceLock<Mutex<LruCache<String, String>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(TOOL_SESSION_MAP_CAP).unwrap())))
+fn tool_session_disk_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::modules::account::get_data_dir()
+        .ok()
+        .map(|d| d.join("tool_session_map.json"))
+}
+
+pub fn load_tool_session_map_from_path(
+    path: &Path,
+    target: &mut LruCache<String, (String, i64)>,
+    now: i64,
+) -> usize {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, (String, i64)>>(&raw) else {
+        return 0;
+    };
+    let mut entries: Vec<(String, (String, i64))> = map
+        .into_iter()
+        .filter(|(k, (v, ts))| {
+            k.len() >= MIN_UNIQUE_TOOL_ID_LEN && !v.is_empty() && now - *ts <= TOOL_SESSION_TTL_SECS
+        })
+        .collect();
+    entries.sort_by_key(|(_, (_, ts))| *ts);
+    let mut restored = 0usize;
+    for (k, val) in entries {
+        target.put(k, val);
+        restored += 1;
+    }
+    restored
+}
+
+pub fn save_tool_session_map_to_path(
+    path: &Path,
+    source: &LruCache<String, (String, i64)>,
+    now: i64,
+) {
+    let snapshot: HashMap<String, (String, i64)> = source
+        .iter()
+        .filter(|(_, (_, ts))| now - *ts <= TOOL_SESSION_TTL_SECS)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Ok(json) = serde_json::to_string(&snapshot) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, json);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+fn tool_session_map() -> &'static Mutex<LruCache<String, (String, i64)>> {
+    static MAP: OnceLock<Mutex<LruCache<String, (String, i64)>>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut cache = LruCache::new(NonZeroUsize::new(TOOL_SESSION_MAP_CAP).unwrap());
+        if let Some(path) = tool_session_disk_path() {
+            let now = chrono::Utc::now().timestamp();
+            let restored = load_tool_session_map_from_path(&path, &mut cache, now);
+            if restored > 0 {
+                tracing::info!(
+                    "[SessionManager] Restored {} persisted tool_call_id->session binding(s) from disk",
+                    restored
+                );
+            }
+        }
+        Mutex::new(cache)
+    })
 }
 
 fn resolve_or_register_session_via_tool_ids(raw_sid: String, tool_ids: &[String]) -> String {
@@ -23,38 +95,54 @@ fn resolve_or_register_session_via_tool_ids(raw_sid: String, tool_ids: &[String]
         return raw_sid;
     }
 
-    let mut map = tool_session_map().lock();
-    // 优先反查任意一个高熵 tool_call_id 是否已归属于旧会话（例如刚刚发生上下文压缩）
-    let mut canonical_sid: Option<String> = None;
-    for tid in tool_ids {
-        if tid.len() < MIN_UNIQUE_TOOL_ID_LEN {
-            continue;
-        }
-        if let Some(existing) = map.get(tid) {
-            canonical_sid = Some(existing.clone());
-            break;
-        }
-    }
-
-    let resolved = match canonical_sid {
-        Some(prev_sid) => {
-            if prev_sid != raw_sid {
-                tracing::info!(
-                    "[SessionManager] Inherited session_id {} (replacing {}) via overlapping tool_call_id across context compaction",
-                    prev_sid,
-                    raw_sid
-                );
+    let now = chrono::Utc::now().timestamp();
+    let mut changed = false;
+    let resolved = {
+        let mut map = tool_session_map().lock();
+        let mut canonical_sid: Option<String> = None;
+        for tid in tool_ids {
+            if tid.len() < MIN_UNIQUE_TOOL_ID_LEN {
+                continue;
             }
-            prev_sid
+            if let Some((existing, ts)) = map.get(tid) {
+                if now - *ts <= TOOL_SESSION_TTL_SECS {
+                    canonical_sid = Some(existing.clone());
+                    break;
+                }
+            }
         }
-        None => raw_sid,
-    };
 
-    for tid in tool_ids {
-        if tid.len() >= MIN_UNIQUE_TOOL_ID_LEN {
-            map.put(tid.clone(), resolved.clone());
+        let resolved = match canonical_sid {
+            Some(prev_sid) => {
+                if prev_sid != raw_sid {
+                    tracing::info!(
+                        "[SessionManager] Inherited session_id {} (replacing {}) via overlapping tool_call_id across context compaction",
+                        prev_sid,
+                        raw_sid
+                    );
+                }
+                prev_sid
+            }
+            None => raw_sid,
+        };
+
+        for tid in tool_ids {
+            if tid.len() >= MIN_UNIQUE_TOOL_ID_LEN {
+                let prev = map.put(tid.clone(), (resolved.clone(), now));
+                if prev.map(|(s, _)| s).as_deref() != Some(resolved.as_str()) {
+                    changed = true;
+                }
+            }
         }
-    }
+
+        if changed {
+            if let Some(path) = tool_session_disk_path() {
+                save_tool_session_map_to_path(&path, &map, now);
+            }
+        }
+
+        resolved
+    };
 
     resolved
 }

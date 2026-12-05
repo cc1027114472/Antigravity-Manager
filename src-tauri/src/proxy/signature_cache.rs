@@ -1,18 +1,82 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 use lru::LruCache;
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 
 // Node.js proxy uses 2 hours TTL
 const SIGNATURE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const OWNER_TTL_SECS: i64 = 7 * 24 * 3600;
 const MIN_SIGNATURE_LENGTH: usize = 50;
 
 // Bounded hard limits for different cache layers (guaranteeing O(1) eviction)
 const TOOL_CACHE_LIMIT: usize = 1000;    // Layer 1: Tool-specific signatures
 const FAMILY_CACHE_LIMIT: usize = 1000;  // Layer 2: Model family mappings
 const SESSION_CACHE_LIMIT: usize = 2000; // Layer 3 & 4: Session-based signatures & reasonings
+const OWNER_CACHE_LIMIT: usize = 10_000; // Layer 5: Compact sig_hash -> account_id (persisted)
+
+fn sig_owner_key(signature: &str) -> String {
+    let digest = Sha256::digest(signature.as_bytes());
+    let hex = format!("{:x}", digest);
+    hex[..24].to_string()
+}
+
+fn signature_owners_disk_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::modules::account::get_data_dir()
+        .ok()
+        .map(|d| d.join("signature_owners.json"))
+}
+
+pub fn load_signature_owners_from_path(
+    path: &Path,
+    target: &mut LruCache<String, (String, i64)>,
+    now: i64,
+) -> usize {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, (String, i64)>>(&raw) else {
+        return 0;
+    };
+    let mut entries: Vec<(String, (String, i64))> = map
+        .into_iter()
+        .filter(|(k, (acc, ts))| !k.is_empty() && !acc.is_empty() && now - *ts <= OWNER_TTL_SECS)
+        .collect();
+    entries.sort_by_key(|(_, (_, ts))| *ts);
+    let mut restored = 0usize;
+    for (k, v) in entries {
+        target.put(k, v);
+        restored += 1;
+    }
+    restored
+}
+
+pub fn save_signature_owners_to_path(
+    path: &Path,
+    source: &LruCache<String, (String, i64)>,
+    now: i64,
+) {
+    let snapshot: HashMap<String, (String, i64)> = source
+        .iter()
+        .filter(|(_, (_, ts))| now - *ts <= OWNER_TTL_SECS)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Ok(json) = serde_json::to_string(&snapshot) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, json);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
 
 /// Cache entry with timestamp for TTL
 #[derive(Clone, Debug)]
@@ -59,8 +123,8 @@ pub struct SignatureCache {
     /// Layer 4: Session ID -> Assistant Reasoning Text History
     session_reasonings: Mutex<LruCache<String, CacheEntry<Vec<String>>>>,
 
-    /// Layer 5: Signature -> Originating Account ID (for cross-account signature isolation)
-    signature_owners: Mutex<LruCache<String, CacheEntry<String>>>,
+    /// Layer 5: Signature Hash -> (Originating Account ID, Updated Timestamp)
+    signature_owners: Mutex<LruCache<String, (String, i64)>>,
 
     /// Layer 6: Session ID -> Last Served Account ID (tracks forced cross-account handoffs)
     session_last_account: Mutex<LruCache<String, CacheEntry<String>>>,
@@ -71,12 +135,23 @@ pub struct SignatureCache {
 
 impl SignatureCache {
     fn new() -> Self {
+        let mut owners_lru = LruCache::new(NonZeroUsize::new(OWNER_CACHE_LIMIT).unwrap());
+        if let Some(path) = signature_owners_disk_path() {
+            let now = chrono::Utc::now().timestamp();
+            let restored = load_signature_owners_from_path(&path, &mut owners_lru, now);
+            if restored > 0 {
+                tracing::info!(
+                    "[SignatureCache] Restored {} persisted signature->account binding(s) from disk",
+                    restored
+                );
+            }
+        }
         Self {
             tool_signatures: Mutex::new(LruCache::new(NonZeroUsize::new(TOOL_CACHE_LIMIT).unwrap())),
             thinking_families: Mutex::new(LruCache::new(NonZeroUsize::new(FAMILY_CACHE_LIMIT).unwrap())),
             session_signatures: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
             session_reasonings: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
-            signature_owners: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
+            signature_owners: Mutex::new(owners_lru),
             session_last_account: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
             session_switched_accounts: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
         }
@@ -259,29 +334,35 @@ impl SignatureCache {
 
     // ===== Layer 5-7: Cross-Account Signature Ownership & Handoff Tracking =====
 
-    /// 记录某条 thoughtSignature 对应的签发账号 ID
+    /// 记录某条 thoughtSignature 对应的签发账号 ID（紧凑哈希索引并落盘持久化）
     pub fn cache_signature_owner(&self, signature: &str, account_id: &str) {
         if signature.len() < MIN_SIGNATURE_LENGTH || account_id.is_empty() {
             return;
         }
+        let key = sig_owner_key(signature);
+        let now = chrono::Utc::now().timestamp();
         let mut cache = self.signature_owners.lock();
-        cache.put(
-            signature.to_string(),
-            CacheEntry::new(account_id.to_string()),
-        );
+        let prev = cache.put(key, (account_id.to_string(), now));
+        if prev.map(|(a, _)| a).as_deref() != Some(account_id) {
+            if let Some(path) = signature_owners_disk_path() {
+                save_signature_owners_to_path(&path, &cache, now);
+            }
+        }
     }
 
     /// 查询某条 thoughtSignature 的签发账号 ID
     pub fn get_signature_owner(&self, signature: &str) -> Option<String> {
+        let key = sig_owner_key(signature);
+        let now = chrono::Utc::now().timestamp();
         let mut cache = self.signature_owners.lock();
-        if let Some(entry) = cache.get(signature) {
-            if !entry.is_expired() {
-                return Some(entry.data.clone());
+        if let Some((acc, ts)) = cache.get(&key) {
+            if now - *ts <= OWNER_TTL_SECS {
+                return Some(acc.clone());
             }
         } else {
             return None;
         }
-        cache.pop(signature);
+        cache.pop(&key);
         None
     }
 

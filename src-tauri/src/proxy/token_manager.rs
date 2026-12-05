@@ -188,8 +188,69 @@ pub struct TokenManager {
 }
 
 impl TokenManager {
+    const SESSION_STICKY_TTL_SECS: i64 = 7 * 24 * 3600;
+    const SESSION_STICKY_MAX_ENTRIES: usize = 5000;
+
+    fn session_accounts_disk_path(data_dir: &std::path::Path) -> PathBuf {
+        data_dir.join("session_accounts.json")
+    }
+
+    fn load_session_accounts_from_disk(
+        data_dir: &std::path::Path,
+        target: &DashMap<String, String>,
+    ) -> usize {
+        let path = Self::session_accounts_disk_path(data_dir);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return 0;
+        };
+        let now = chrono::Utc::now().timestamp();
+        let Ok(map) = serde_json::from_str::<HashMap<String, (String, i64)>>(&raw) else {
+            return 0;
+        };
+        let mut restored = 0usize;
+        for (sid, (acc_id, ts)) in map {
+            if now - ts <= Self::SESSION_STICKY_TTL_SECS && !sid.is_empty() && !acc_id.is_empty() {
+                target.insert(sid, acc_id);
+                restored += 1;
+            }
+        }
+        restored
+    }
+
+    pub fn save_session_accounts_to_disk(&self) {
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let path = Self::session_accounts_disk_path(&self.data_dir);
+        let now = chrono::Utc::now().timestamp();
+        let mut entries: Vec<(String, (String, i64))> = self
+            .session_accounts
+            .iter()
+            .take(Self::SESSION_STICKY_MAX_ENTRIES)
+            .map(|e| (e.key().clone(), (e.value().clone(), now)))
+            .collect();
+        entries.truncate(Self::SESSION_STICKY_MAX_ENTRIES);
+        let snapshot: HashMap<String, (String, i64)> = entries.into_iter().collect();
+        if let Ok(json) = serde_json::to_string(&snapshot) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::write(&path, json);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+
     /// 创建新的 TokenManager
     pub fn new(data_dir: PathBuf) -> Self {
+        let session_accounts = Arc::new(DashMap::new());
+        let restored = Self::load_session_accounts_from_disk(&data_dir, &session_accounts);
+        if restored > 0 {
+            tracing::info!(
+                "[StickySession] Restored {} persisted session->account binding(s) from {:?}",
+                restored,
+                Self::session_accounts_disk_path(&data_dir)
+            );
+        }
         Self {
             tokens: Arc::new(DashMap::new()),
             current_index: Arc::new(AtomicUsize::new(0)),
@@ -197,7 +258,7 @@ impl TokenManager {
             data_dir,
             rate_limit_tracker: Arc::new(RateLimitTracker::new()),
             sticky_config: Arc::new(tokio::sync::RwLock::new(StickySessionConfig::default())),
-            session_accounts: Arc::new(DashMap::new()),
+            session_accounts,
             account_active_sessions: Arc::new(DashMap::new()),
             preferred_account_id: Arc::new(tokio::sync::RwLock::new(None)), // [FIX #820]
             health_scores: Arc::new(DashMap::new()),
@@ -2516,6 +2577,7 @@ impl TokenManager {
     pub fn unbind_session_by_id(&self, session_id: &str) {
         if self.session_accounts.remove(session_id).is_some() {
             crate::proxy::SignatureCache::global().delete_session_signature(session_id);
+            self.save_session_accounts_to_disk();
         }
     }
 
@@ -2526,6 +2588,7 @@ impl TokenManager {
             .insert(session_id.to_string(), account_id.to_string());
         if prev.as_deref() != Some(account_id) {
             crate::proxy::SignatureCache::global().delete_session_signature(session_id);
+            self.save_session_accounts_to_disk();
         }
         self.record_account_session_activity(account_id, session_id);
     }
@@ -4461,11 +4524,7 @@ impl TokenManager {
                     }
 
                     if let Some(sid) = session_id {
-                        if entered_nap {
-                            self.session_accounts
-                                .retain(|_, v| v != &selected.account_id);
-                            self.unbind_account_session(&selected.account_id);
-                        } else if scheduling.mode != SchedulingMode::PerformanceFirst {
+                        if scheduling.mode != SchedulingMode::PerformanceFirst {
                             self.bind_session_account(sid, &selected.account_id);
                             tracing::info!(
                                 "Sticky Session: Bound healthy account {} to session {}",

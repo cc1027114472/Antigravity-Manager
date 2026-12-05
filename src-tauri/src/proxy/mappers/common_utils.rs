@@ -104,31 +104,30 @@ pub fn normalize_raw_skip_thought_signatures(
     normalized
 }
 
-/// 被迫跨号接力时的外号 `thoughtSignature` 精准脱敏：
-/// - 同号正常对话（未发生跨号切换）：直接返回 0，**绝不改动请求体中任何一个字节**，保持与官方抓包 100% 一致；
-/// - 仅当 `session_id` 确认从旧账号切换至新账号 `current_account_id` 后：
-///   - 保留 `current_account_id` 自己新产生的 `thoughtSignature`（及官方哨兵值）；
-///   - 将属于旧账号的 `thoughtSignature` 按模型族安全脱敏：
-///     - Gemini 模型：`functionCall` 替换为 `SKIP_THOUGHT_SIGNATURE_VALIDATOR`，非工具块直接移除；
-///     - Claude 模型：移除旧号签名（不注入 Gemini 哨兵，防止触发 Claude 400）；
-///   - 对同一历史轮次中包含外号签名的 `thought: true` 文本块降级为普通文本（移除 `"thought"`），避免无签名 `thought: true` 被上游拒收。
+/// 基于 `thoughtSignature -> account_id` 归属绑定的全量外号签名替换：
+/// - 每条真实 `thoughtSignature` 均绑定其原产签发账号（并落盘持久化）；
+/// - 同账号正常续接（请求内所有签名均由 `current_account_id` 签发）：**0 字节改动**，与官方抓包 100% 一致；
+/// - 只要发生换号（或因原号限流/重启/外部带入导致出现任何非 `current_account_id` 签发的 `thoughtSignature`）：
+///   立即将该请求中所有非本号签发的 `thoughtSignature` **一次性全量替换**：
+///   - Gemini 模型：`functionCall` 全部替换为官方 Base64 哨兵 `SKIP_THOUGHT_SIGNATURE_VALIDATOR`，非工具块移除签名，同轮 `thought: true` 降级为普通文本；
+///   - Claude 模型：全部移除旧号签名并将同轮 `thought: true` 降级为普通文本；
+///   - 新账号自己后续轮次新产生的签名（`owner == current_account_id`）正常保留。
 pub fn sanitize_foreign_account_signatures(
     v1internal_body: &mut Value,
     session_id: &str,
     current_account_id: &str,
     mapped_model: &str,
 ) -> usize {
-    // 无论是否跨号，先将第三方客户端传入的明文 "skip_thought_signature_validator" 归一化为官方 Base64 哨兵
+    // 先将第三方客户端传入的明文 "skip_thought_signature_validator" 归一化为官方 Base64 哨兵
     let normalized_raw = normalize_raw_skip_thought_signatures(v1internal_body, mapped_model);
 
-    if session_id.is_empty() || current_account_id.is_empty() {
+    if current_account_id.is_empty() {
         return normalized_raw;
     }
 
     let sig_cache = crate::proxy::SignatureCache::global();
-    let switched = sig_cache.record_session_account(session_id, current_account_id);
-    if !switched {
-        return normalized_raw;
+    if !session_id.is_empty() {
+        let _ = sig_cache.record_session_account(session_id, current_account_id);
     }
 
     let is_claude = mapped_model.to_lowercase().contains("claude");
@@ -139,7 +138,7 @@ pub fn sanitize_foreign_account_signatures(
         .and_then(|r| r.get_mut("contents"))
         .and_then(|c| c.as_array_mut())
     else {
-        return 0;
+        return normalized_raw;
     };
 
     for content in contents.iter_mut() {
@@ -165,11 +164,11 @@ pub fn sanitize_foreign_account_signatures(
                 }
                 let owner = sig_cache.get_signature_owner(&sig);
                 if owner.as_deref() == Some(current_account_id) {
-                    // 当前新账号自己后续生成的签名，完整保留
+                    // 确认为当前账号自己签发的签名 -> 100% 原样保留
                     continue;
                 }
 
-                // 属于旧账号或来源未知（切换前由客户端历史带入）的签名，执行脱敏
+                // 任何非当前账号签发的签名（旧号签名或未知外部签名） -> 全部替换/剥离
                 turn_had_foreign_sig = true;
                 sanitized_count += 1;
 
@@ -201,7 +200,7 @@ pub fn sanitize_foreign_account_signatures(
 
     if sanitized_count > 0 {
         tracing::info!(
-            "🧹 [CrossAccountSanitizer] Sanitized {} foreign thoughtSignature(s) for session {} on new account {} (model: {})",
+            "🧹 [CrossAccountSanitizer] Replaced {} non-owned thoughtSignature(s) for session '{}' on account {} (model: {})",
             sanitized_count,
             session_id,
             current_account_id,
@@ -209,7 +208,7 @@ pub fn sanitize_foreign_account_signatures(
         );
     }
 
-    sanitized_count
+    normalized_raw + sanitized_count
 }
 
 /// Model used by official Antigravity for standalone `web_search` requests.
@@ -2066,5 +2065,32 @@ mod extract_text_tests {
             1
         );
         assert!(claude_body["request"]["contents"][0]["parts"][0].get("thoughtSignature").is_none());
+    }
+
+    #[test]
+    fn test_foreign_or_unknown_signatures_replaced_even_without_in_memory_switch() {
+        // 模拟容器重启后或首次在 acc-B 上收到携带旧号/未知签名的多轮历史 -> 即使内存未记录切换，也必须全量替换！
+        let foreign_sig = "F".repeat(84);
+        let mut body = json!({
+            "request": {
+                "contents": [{
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": "old thought" },
+                        { "functionCall": { "name": "read_file", "args": {} }, "thoughtSignature": foreign_sig }
+                    ]
+                }]
+            }
+        });
+        assert_eq!(
+            sanitize_foreign_account_signatures(&mut body, "sid-first-seen-after-restart", "acc-B", "gemini-4-hydrogen-sonar"),
+            1
+        );
+        let parts = &body["request"]["contents"][0]["parts"];
+        assert!(parts[0].get("thought").is_none());
+        assert_eq!(
+            parts[1]["thoughtSignature"].as_str(),
+            Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+        );
     }
 }
