@@ -44,6 +44,111 @@ pub fn merge_system_instruction_chunks<S: AsRef<str>>(chunks: &[S]) -> Option<St
 pub const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str =
     "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 
+/// 被迫跨号接力时的外号 `thoughtSignature` 精准脱敏：
+/// - 同号正常对话（未发生跨号切换）：直接返回 0，**绝不改动请求体中任何一个字节**，保持与官方抓包 100% 一致；
+/// - 仅当 `session_id` 确认从旧账号切换至新账号 `current_account_id` 后：
+///   - 保留 `current_account_id` 自己新产生的 `thoughtSignature`（及官方哨兵值）；
+///   - 将属于旧账号的 `thoughtSignature` 按模型族安全脱敏：
+///     - Gemini 模型：`functionCall` 替换为 `SKIP_THOUGHT_SIGNATURE_VALIDATOR`，非工具块直接移除；
+///     - Claude 模型：移除旧号签名（不注入 Gemini 哨兵，防止触发 Claude 400）；
+///   - 对同一历史轮次中包含外号签名的 `thought: true` 文本块降级为普通文本（移除 `"thought"`），避免无签名 `thought: true` 被上游拒收。
+pub fn sanitize_foreign_account_signatures(
+    v1internal_body: &mut Value,
+    session_id: &str,
+    current_account_id: &str,
+    mapped_model: &str,
+) -> usize {
+    if session_id.is_empty() || current_account_id.is_empty() {
+        return 0;
+    }
+
+    let sig_cache = crate::proxy::SignatureCache::global();
+    let switched = sig_cache.record_session_account(session_id, current_account_id);
+    if !switched {
+        return 0;
+    }
+
+    let is_claude = mapped_model.to_lowercase().contains("claude");
+    let mut sanitized_count = 0usize;
+
+    let Some(contents) = v1internal_body
+        .get_mut("request")
+        .and_then(|r| r.get_mut("contents"))
+        .and_then(|c| c.as_array_mut())
+    else {
+        return 0;
+    };
+
+    for content in contents.iter_mut() {
+        let Some(parts) = content.get_mut("parts").and_then(|p| p.as_array_mut()) else {
+            continue;
+        };
+
+        let mut turn_had_foreign_sig = false;
+
+        for part in parts.iter_mut() {
+            let Some(obj) = part.as_object_mut() else {
+                continue;
+            };
+
+            let sig_opt = obj
+                .get("thoughtSignature")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            if let Some(sig) = sig_opt {
+                if sig == SKIP_THOUGHT_SIGNATURE_VALIDATOR {
+                    continue;
+                }
+                let owner = sig_cache.get_signature_owner(&sig);
+                if owner.as_deref() == Some(current_account_id) {
+                    // 当前新账号自己后续生成的签名，完整保留
+                    continue;
+                }
+
+                // 属于旧账号或来源未知（切换前由客户端历史带入）的签名，执行脱敏
+                turn_had_foreign_sig = true;
+                sanitized_count += 1;
+
+                if obj.contains_key("functionCall") {
+                    if is_claude {
+                        obj.remove("thoughtSignature");
+                    } else {
+                        obj.insert(
+                            "thoughtSignature".to_string(),
+                            json!(SKIP_THOUGHT_SIGNATURE_VALIDATOR),
+                        );
+                    }
+                } else {
+                    obj.remove("thoughtSignature");
+                }
+            }
+        }
+
+        if turn_had_foreign_sig {
+            for part in parts.iter_mut() {
+                if let Some(obj) = part.as_object_mut() {
+                    if obj.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                        obj.remove("thought");
+                    }
+                }
+            }
+        }
+    }
+
+    if sanitized_count > 0 {
+        tracing::info!(
+            "🧹 [CrossAccountSanitizer] Sanitized {} foreign thoughtSignature(s) for session {} on new account {} (model: {})",
+            sanitized_count,
+            session_id,
+            current_account_id,
+            mapped_model
+        );
+    }
+
+    sanitized_count
+}
+
 /// Model used by official Antigravity for standalone `web_search` requests.
 pub const WEB_SEARCH_MODEL: &str = "gemini-3.5-flash-lite";
 
@@ -1764,5 +1869,95 @@ mod extract_text_tests {
             extract_v1internal_sse_text(sse).as_deref(),
             Some("<state_snapshot>hello</state_snapshot>")
         );
+    }
+
+    #[test]
+    fn test_sanitize_foreign_account_signatures_same_vs_switched() {
+        let sig_a = "A".repeat(80);
+        let sig_b = "B".repeat(80);
+        let sid_gemini = "sid-cross-acc-gemini-test";
+        let sid_claude = "sid-cross-acc-claude-test";
+
+        let sig_cache = crate::proxy::SignatureCache::global();
+        sig_cache.cache_signature_owner(&sig_a, "acc-A");
+        sig_cache.cache_signature_owner(&sig_b, "acc-B");
+
+        // 1. 同号（acc-A）正常对话：0 字节改动
+        let mut body_same = json!({
+            "request": {
+                "contents": [{
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": "plan" },
+                        { "functionCall": { "name": "read_file", "args": {} }, "thoughtSignature": sig_a }
+                    ]
+                }]
+            }
+        });
+        let before = body_same.clone();
+        assert_eq!(
+            sanitize_foreign_account_signatures(&mut body_same, sid_gemini, "acc-A", "gemini-3.1-pro-high"),
+            0
+        );
+        assert_eq!(body_same, before, "same-account turn must remain byte-for-byte untouched");
+
+        // 2. 被迫跨号到 acc-B（Gemini 模型）：旧号 A 签名替换为哨兵并降级 thought:true，新号 B 签名完整保留
+        let mut body_gemini_switched = json!({
+            "request": {
+                "contents": [
+                    {
+                        "role": "model",
+                        "parts": [
+                            { "thought": true, "text": "old plan from A" },
+                            { "functionCall": { "name": "read_file", "args": {} }, "thoughtSignature": sig_a }
+                        ]
+                    },
+                    {
+                        "role": "model",
+                        "parts": [
+                            { "thought": true, "text": "new plan from B" },
+                            { "functionCall": { "name": "write_file", "args": {} }, "thoughtSignature": sig_b }
+                        ]
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            sanitize_foreign_account_signatures(&mut body_gemini_switched, sid_gemini, "acc-B", "gemini-3.1-pro-high"),
+            1
+        );
+        let turn0 = &body_gemini_switched["request"]["contents"][0]["parts"];
+        assert!(turn0[0].get("thought").is_none(), "foreign thought:true should be downgraded");
+        assert_eq!(
+            turn0[1]["thoughtSignature"].as_str(),
+            Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+        );
+        let turn1 = &body_gemini_switched["request"]["contents"][1]["parts"];
+        assert_eq!(turn1[0]["thought"].as_bool(), Some(true), "new account thought:true preserved");
+        assert_eq!(turn1[1]["thoughtSignature"].as_str(), Some(sig_b.as_str()));
+
+        // 3. 被迫跨号到 acc-B（Claude 模型）：剥离旧号 A 签名且绝不注入 Gemini 哨兵
+        assert_eq!(
+            sanitize_foreign_account_signatures(&mut json!({}), sid_claude, "acc-A", "claude-sonnet-4-6"),
+            0
+        );
+        let mut body_claude_switched = json!({
+            "request": {
+                "contents": [{
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": "claude thought from A" },
+                        { "functionCall": { "name": "bash", "args": {} }, "thoughtSignature": sig_a }
+                    ]
+                }]
+            }
+        });
+        assert_eq!(
+            sanitize_foreign_account_signatures(&mut body_claude_switched, sid_claude, "acc-B", "claude-sonnet-4-6"),
+            1
+        );
+        let c_parts = &body_claude_switched["request"]["contents"][0]["parts"];
+        assert!(c_parts[0].get("thought").is_none());
+        assert!(c_parts[1].get("thoughtSignature").is_none(), "Claude must not get Gemini sentinel");
     }
 }

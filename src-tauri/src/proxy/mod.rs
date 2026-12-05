@@ -63,8 +63,9 @@ pub use security::ProxySecurityConfig;
 pub use server::AxumServer;
 pub use signature_cache::SignatureCache;
 pub use toxic_cache::{
-    calculate_fingerprint, check_request_503_cooldown, check_toxic, clear_request_503,
-    record_request_503, record_toxic, ToxicEntry,
+    calculate_fingerprint, check_request_503_cooldown, check_toxic, check_toxic_session,
+    clear_request_503, is_tos_or_disabled_error, record_request_503, record_toxic,
+    record_toxic_session, ToxicEntry,
 };
 #[allow(unused_imports)]
 pub use token_manager::{AcquiredToken, TokenAcquireError, TokenManager};

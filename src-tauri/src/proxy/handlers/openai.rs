@@ -605,6 +605,18 @@ pub async fn handle_chat_completions(
 
         // 3. 提取 SessionId (粘性指纹)
         let session_id = SessionManager::extract_openai_session_id(&openai_req);
+        if let Some((toxic_status, toxic_body)) =
+            crate::proxy::toxic_cache::check_toxic_session(&session_id)
+        {
+            tracing::warn!(
+                "[{}] 🚫 [OpenAI] Fast early rejection on toxic session_id: {}",
+                trace_id,
+                session_id
+            );
+            return Ok(
+                (toxic_status, [("content-type", "application/json")], toxic_body).into_response(),
+            );
+        }
 
         // 4. 容量感知前置选号并原子锁定槽位租约
         let acquired = match token_manager
@@ -687,11 +699,17 @@ pub async fn handle_chat_completions(
         }
 
         // 4. 转换请求 (返回内容包含 session_id, message_count, prefix_hash)
-        let (gemini_body, session_id, message_count, _prefix_hash) = transform_openai_request(
+        let (mut gemini_body, session_id, message_count, _prefix_hash) = transform_openai_request(
             &openai_req,
             &project_id,
             &mapped_model,
             proxy_token.as_ref(),
+        );
+        crate::proxy::mappers::common_utils::sanitize_foreign_account_signatures(
+            &mut gemini_body,
+            &session_id,
+            &account_id,
+            &mapped_model,
         );
         let gemini_body_for_debug = gemini_body.clone();
 
@@ -1231,17 +1249,22 @@ pub async fn handle_chat_completions(
 
         // 遇到 403 Forbidden 立即硬熔断：记录毒丸指纹(TTL 30分钟)，标记反代已禁用、移出可用号池并持久化，彻底禁止任何重试，立刻返回响应
         if status_code == 403 {
-            // [TOXIC CACHE] 若包含 TOS_VIOLATION 或 disabled，记录毒丸指纹 1800 秒，严禁重试换号
-            let is_tos_or_disabled = error_text.contains("TOS_VIOLATION")
-                || error_text.to_uppercase().contains("TOS_VIOLATION")
-                || error_text.contains("disabled")
-                || error_text.to_lowercase().contains("disabled");
+            // [TOXIC CACHE] 若包含 TOS_VIOLATION 或 disabled，同时记录请求指纹与会话级毒丸熔断 1800 秒，严禁重试换号
+            let is_tos_or_disabled =
+                crate::proxy::toxic_cache::is_tos_or_disabled_error(&error_text);
             if is_tos_or_disabled {
                 crate::proxy::toxic_cache::record_toxic(&toxic_fp, 403, error_text.clone(), 1800);
+                crate::proxy::toxic_cache::record_toxic_session(
+                    &session_id,
+                    403,
+                    error_text.clone(),
+                    1800,
+                );
                 let fp_prefix = if toxic_fp.len() >= 12 { &toxic_fp[..12] } else { &toxic_fp };
                 tracing::warn!(
-                    "🚫 [ToxicCache] Recorded toxic payload for OpenAI (fingerprint: {}): TOS_VIOLATION / disabled detected",
-                    fp_prefix
+                    "🚫 [ToxicCache] Recorded toxic payload & session for OpenAI (fingerprint: {}, session: {}): TOS_VIOLATION / disabled detected",
+                    fp_prefix,
+                    session_id
                 );
             }
             let target_acc_id = token_manager
@@ -2426,6 +2449,17 @@ pub async fn handle_completions(
         // 3. 提取 SessionId (复用)
         // [New] 使用 TokenManager 内部逻辑提取 session_id，支持粘性调度
         let session_id_str = SessionManager::extract_openai_session_id(&openai_req);
+        if let Some((toxic_status, toxic_body)) =
+            crate::proxy::toxic_cache::check_toxic_session(&session_id_str)
+        {
+            tracing::warn!(
+                "[{}] 🚫 [Codex] Fast early rejection on toxic session_id: {}",
+                trace_id,
+                session_id_str
+            );
+            return (toxic_status, [("content-type", "application/json")], toxic_body)
+                .into_response();
+        }
         let session_id = Some(session_id_str.as_str());
 
         let acquired = match token_manager
@@ -2498,11 +2532,17 @@ pub async fn handle_completions(
         }
 
         let proxy_token = token_manager.get_token_by_id(&account_id);
-        let (gemini_body, session_id, message_count, _prefix_hash) = transform_openai_request(
+        let (mut gemini_body, session_id, message_count, _prefix_hash) = transform_openai_request(
             &openai_req,
             &project_id,
             &mapped_model,
             proxy_token.as_ref(),
+        );
+        crate::proxy::mappers::common_utils::sanitize_foreign_account_signatures(
+            &mut gemini_body,
+            &session_id,
+            &account_id,
+            &mapped_model,
         );
         let gemini_body_for_debug = gemini_body.clone();
         if debug_logger::is_enabled(&debug_cfg) {
@@ -3268,6 +3308,58 @@ pub async fn handle_completions(
                     peak,
                 )
                 .await;
+        }
+
+        if status_code == 403 {
+            let is_tos_or_disabled =
+                crate::proxy::toxic_cache::is_tos_or_disabled_error(&error_text);
+            if is_tos_or_disabled {
+                crate::proxy::toxic_cache::record_toxic(&toxic_fp, 403, error_text.clone(), 1800);
+                crate::proxy::toxic_cache::record_toxic_session(
+                    &session_id_str,
+                    403,
+                    error_text.clone(),
+                    1800,
+                );
+                let fp_prefix = if toxic_fp.len() >= 12 { &toxic_fp[..12] } else { &toxic_fp };
+                tracing::warn!(
+                    "🚫 [ToxicCache] Recorded toxic payload & session for Codex (fingerprint: {}, session: {}): TOS_VIOLATION / disabled detected",
+                    fp_prefix,
+                    session_id_str
+                );
+            }
+            let target_acc_id = token_manager
+                .get_account_id_by_email(&email)
+                .unwrap_or_else(|| account_id.clone());
+
+            if let Err(e) = token_manager.set_forbidden(&target_acc_id, &error_text).await {
+                tracing::error!("Failed to set forbidden status for Codex {}: {}", email, e);
+            } else {
+                tracing::warn!("🚫 [Codex] Account {} marked as forbidden (403), proxy disabled immediately", email);
+            }
+
+            if error_text.contains("VALIDATION_REQUIRED")
+                || error_text.contains("verify your account")
+                || error_text.contains("validation_url")
+            {
+                let block_minutes = 10i64;
+                let block_until = chrono::Utc::now().timestamp() + (block_minutes * 60);
+                let _ = token_manager
+                    .set_validation_block_public(&target_acc_id, block_until, &error_text)
+                    .await;
+            }
+
+            return (
+                status,
+                crate::proxy::account_inflight::account_headers(
+                    &email,
+                    Some(&account_id),
+                    Some(mapped_model.as_str()),
+                    crate::proxy::account_inflight::sample_peak(&mut inflight_guard),
+                ),
+                error_text,
+            )
+                .into_response();
         }
 
         if status_code == 401 {

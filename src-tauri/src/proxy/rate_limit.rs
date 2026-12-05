@@ -954,6 +954,24 @@ impl HumanizedPacer {
         entry.last_oauth_refresh_at = Some(now);
     }
 
+    /// 仅检查专属代理 RED->GREEN 恢复期门禁（用于已绑定粘性会话续接，保留真实网络健康保护）
+    pub fn check_egress_recovery_hold(
+        &self,
+        account_id: &str,
+        footprint: RequestFootprint,
+    ) -> Option<LeaseRejectReason> {
+        if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
+            if let Some(elapsed) = pool.dedicated_recovery_elapsed_secs(account_id) {
+                if let Some(wait) = remaining_recovery_hold_secs_for_tier(elapsed, footprint.tier) {
+                    return Some(LeaseRejectReason::EgressRecovery {
+                        retry_after_secs: wait,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// 检查进程级冷启动、专属代理恢复期与新 OAuth Token 保护期对请求的限制：
     /// - 进程冷启动前 60s：拦截 Medium 与 Oversized 请求突刺；
     /// - 专属代理从 RED 恢复 GREEN：
@@ -989,17 +1007,7 @@ impl HumanizedPacer {
             }
         }
 
-        if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
-            if let Some(elapsed) = pool.dedicated_recovery_elapsed_secs(account_id) {
-                if let Some(wait) = remaining_recovery_hold_secs_for_tier(elapsed, footprint.tier) {
-                    return Some(LeaseRejectReason::EgressRecovery {
-                        retry_after_secs: wait,
-                    });
-                }
-            }
-        }
-
-        None
+        self.check_egress_recovery_hold(account_id, footprint)
     }
 
     /// 前置无副作用探测（供 P2C 选号器在全部候选账号上做准入过滤与梯队划分）
@@ -1101,9 +1109,39 @@ impl HumanizedPacer {
         max_slots: usize,
         max_wait_ms: u64,
     ) -> Result<(SlotLeaseGuard, bool), LeaseRejectReason> {
+        self.try_acquire_lease_impl(account_id, footprint, max_slots, max_wait_ms, false)
+    }
+
+    /// 已绑定粘性会话的“一号到底”租约申请：
+    /// 豁免本地软风控（微憩锁 InNap、大包过热 Overheated、冷启动/Token刷新预热期），
+    /// 仅保留真实代理恢复门禁（EgressRecovery）与并发槽位/冷却等待保护，
+    /// 防止长对话在中途被人为拆号换给陌生账号触发 403 TOS_VIOLATION。
+    pub fn try_acquire_sticky_lease(
+        self: & std::sync::Arc<Self>,
+        account_id: &str,
+        footprint: RequestFootprint,
+        max_slots: usize,
+        max_wait_ms: u64,
+    ) -> Result<(SlotLeaseGuard, bool), LeaseRejectReason> {
+        self.try_acquire_lease_impl(account_id, footprint, max_slots, max_wait_ms, true)
+    }
+
+    fn try_acquire_lease_impl(
+        self: & std::sync::Arc<Self>,
+        account_id: &str,
+        footprint: RequestFootprint,
+        max_slots: usize,
+        max_wait_ms: u64,
+        is_sticky_continuation: bool,
+    ) -> Result<(SlotLeaseGuard, bool), LeaseRejectReason> {
         use rand::Rng;
 
-        if let Some(hold) = self.check_global_or_egress_hold(account_id, footprint) {
+        let hold = if is_sticky_continuation {
+            self.check_egress_recovery_hold(account_id, footprint)
+        } else {
+            self.check_global_or_egress_hold(account_id, footprint)
+        };
+        if let Some(hold) = hold {
             return Err(hold);
         }
 
@@ -1114,13 +1152,15 @@ impl HumanizedPacer {
             .entry(account_id.to_string())
             .or_insert_with(|| AccountPacerState::new_default(account_id, now, cap));
 
-        // 1. 小憩硬门禁
+        // 1. 小憩硬门禁（已绑定粘性会话豁免，防止长对话中途被迫切号；小憩仅阻挡新会话分流到此号）
         if let Some(nap) = entry.nap_until {
             if now < nap {
-                let rem = ((nap - now).as_millis() as u64 + 999) / 1000;
-                return Err(LeaseRejectReason::InNap {
-                    remaining_secs: rem.max(1),
-                });
+                if !is_sticky_continuation {
+                    let rem = ((nap - now).as_millis() as u64 + 999) / 1000;
+                    return Err(LeaseRejectReason::InNap {
+                        remaining_secs: rem.max(1),
+                    });
+                }
             } else {
                 entry.nap_until = None;
                 entry.massive_heat = 0.0;
@@ -1129,13 +1169,13 @@ impl HumanizedPacer {
             }
         }
 
-        // 2. 大请求过热与 10 分钟窗口双重前置硬门禁（进门前限制第 3 个大包）
+        // 2. 大请求过热与 10 分钟窗口双重前置硬门禁（已绑定粘性会话豁免，仍正常累计热度以阻挡新会话）
         let current_heat = Self::decayed_heat_at(entry.massive_heat, entry.last_heat_updated_at, now);
         let added_heat = footprint.heat_increment();
         if footprint.is_oversized() {
             let projected = current_heat + added_heat;
             let window_wait = Self::clean_and_compute_oversize_window_wait_secs(&mut entry, now);
-            if projected >= OVERSIZE_HEAT_CAP || window_wait.is_some() {
+            if !is_sticky_continuation && (projected >= OVERSIZE_HEAT_CAP || window_wait.is_some()) {
                 let retry_secs = Self::heat_recovery_secs(current_heat)
                     .max(window_wait.unwrap_or(0))
                     .max(5);

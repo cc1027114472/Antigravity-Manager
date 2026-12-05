@@ -4324,27 +4324,11 @@ impl TokenManager {
                                 );
                                 self.unbind_session_by_id(sid);
                                 self.unbind_account_session(acc_id);
-                            } else if self.pacer.is_sticky_heat_saturated(acc_id) {
-                                tracing::info!(
-                                    "Sticky Session: Bound account {} is sticky-heat-saturated ({:.2} >= sticky threshold), unbinding before request to route to cold account.",
-                                    bound_token.email,
-                                    self.pacer.get_account_heat(acc_id)
-                                );
-                                self.unbind_session_by_id(sid);
-                                self.unbind_account_session(acc_id);
-                            } else if footprint.prompt_tokens > crate::proxy::account_selector::TIER2_WARMING_MAX_INPUT_TOKENS
-                                && !crate::proxy::account_selector::is_hourly_sweet_spot(acc_id)
-                            {
-                                tracing::info!(
-                                    "Sticky Session: Pre-unbinding {} before request ({} tokens, hourly usage >= 60%); switching to available sweet-spot account.",
-                                    bound_token.email,
-                                    footprint.prompt_tokens
-                                );
-                                self.unbind_session_by_id(sid);
-                                self.unbind_account_session(acc_id);
                             } else {
+                                // 粘性会话“一号到底”：已绑定账号只要未限流/未配额保护/未禁用，
+                                // 豁免热度饱和、小时甜区与微憩强拆，始终在原号延续会话以保 KV 缓存与防跨号 403。
                                 let max_slots = self.effective_slot_count(acc_id);
-                                match self.pacer.try_acquire_lease(
+                                match self.pacer.try_acquire_sticky_lease(
                                     acc_id,
                                     footprint,
                                     max_slots,
@@ -4352,50 +4336,27 @@ impl TokenManager {
                                 ) {
                                     Ok((guard, entered_nap)) => {
                                         tracing::debug!(
-                                            "Sticky Session: Reusing bound account {} for session {} (wait: {}ms, tier: {:?})",
+                                            "Sticky Session: Reusing bound account {} for session {} (wait: {}ms, tier: {:?}, nap_for_new_sessions: {})",
                                             bound_token.email,
                                             sid,
                                             guard.reserved_wait_ms(),
-                                            footprint.tier
+                                            footprint.tier,
+                                            entered_nap
                                         );
-                                        if entered_nap {
-                                            // 本轮是触发小憩的最后一轮，立即解绑会话，确保下一轮直接无缝切往新号
-                                            self.session_accounts.retain(|_, v| v != acc_id);
-                                            self.unbind_account_session(acc_id);
-                                        } else {
-                                            self.record_account_session_activity(acc_id, sid);
-                                        }
+                                        // 触发微憩仅阻止新会话分配到该号，当前长对话继续留在原号跑完
+                                        self.record_account_session_activity(acc_id, sid);
                                         selected_with_lease =
                                             Some((bound_token.clone(), guard, entered_nap));
                                     }
                                     Err(reason) => {
-                                        // 关键铁律：小憩、>200K 过热（第 3 个大包）、并发槽全忙或冷却延迟 > 2s 时，
-                                        // 在请求发出前立即解绑粘性会话，直接交由模式 C 切换至空闲冷号！
+                                        // 仅在真实并发槽全忙、冷却超 18s 或专属代理恢复静默期时才被迫切号
                                         match &reason {
-                                            LeaseRejectReason::Overheated {
-                                                current_heat,
-                                                projected_heat,
-                                                ..
-                                            } => {
-                                                tracing::info!(
-                                                    "Sticky Session: Pre-unbinding {} before >200K request (heat {:.2} -> {:.2} >= 3.0), switching to cold account.",
-                                                    bound_token.email,
-                                                    current_heat,
-                                                    projected_heat
-                                                );
-                                            }
-                                            LeaseRejectReason::InNap { remaining_secs } => {
-                                                tracing::info!(
-                                                    "Sticky Session: Bound account {} is in micro-nap ({}s left), unbinding and switching.",
-                                                    bound_token.email,
-                                                    remaining_secs
-                                                );
-                                            }
                                             LeaseRejectReason::CooldownTooLong { wait_ms } => {
                                                 tracing::info!(
-                                                    "Sticky Session: Bound account {} slot cooldown {}ms > 2000ms, decisively unbinding and switching.",
+                                                    "Sticky Session: Bound account {} slot cooldown {}ms > {}ms, unbinding and switching.",
                                                     bound_token.email,
-                                                    wait_ms
+                                                    wait_ms,
+                                                    STICKY_MAX_SLOT_WAIT_MS
                                                 );
                                             }
                                             LeaseRejectReason::SlotsBusy => {
@@ -5080,24 +5041,17 @@ impl TokenManager {
                                 target_model
                             );
                             self.unbind_session_by_id(sid);
-                        } else if pacer_wait > 2000 {
-                            // [NEW] 最佳流派规则：粘性账号冷却时间超过阈值 (2s)，长等容易导致客户端超时，解绑并切换到空闲账号
+                        } else if pacer_wait > STICKY_MAX_SLOT_WAIT_MS {
+                            // 粘性账号冷却超过最大容忍窗口时才解绑换号
                             tracing::info!(
-                                "Sticky Session: Bound account {} requires long cooldown ({}ms > 2000ms), unbinding and switching.",
+                                "Sticky Session: Bound account {} requires long cooldown ({}ms > {}ms), unbinding and switching.",
                                 bound_token.email,
-                                pacer_wait
-                            );
-                            self.unbind_session_by_id(sid);
-                        } else if self.pacer.is_sticky_heat_saturated(acc_id) {
-                            // [Heat Protection] 粘性账号大任务热度饱和，主动解绑分流给冷账号
-                            tracing::info!(
-                                "Sticky Session: Bound account {} is sticky-heat-saturated ({:.2} >= sticky threshold), unbinding to route to cold account.",
-                                bound_token.email,
-                                self.pacer.get_account_heat(acc_id)
+                                pacer_wait,
+                                STICKY_MAX_SLOT_WAIT_MS
                             );
                             self.unbind_session_by_id(sid);
                         } else if !attempted.contains(acc_id) {
-                            // 账号可用且未被标记为尝试失败，优先复用（若 wait <= 2000ms 会在返回前微等以保 Prompt Cache）
+                            // 账号可用且未被标记为尝试失败，优先复用以保 Prompt Cache 与防跨号 403
                             tracing::debug!(
                                 "Sticky Session: Successfully reusing bound account {} for session {} (pacer_wait: {}ms)",
                                 bound_token.email,
@@ -8712,8 +8666,8 @@ mod tests {
         acq2.lease_guard.complete();
         manager.pacer.test_clear_slot_cooldowns(&first_acc);
 
-        // 第 3 个 >200KB 请求：请求进入前即触发过热红线 (projected >= 3.0)，
-        // 必须当场解绑 first_acc 并无缝路由至另一冷账号（绝不报错 429，且绝不被 Mode B 鬼打墙拉回！）
+        // 第 3 个 >200KB 请求：已绑定粘性会话遵循“一号到底”原则，豁免过热强拆继续留在 first_acc 保缓存防跨号 403；
+        // 但全新的未绑定会话（client-session-beta）仍必须严格避开过热的 first_acc，路由到冷号！
         let mut acq3 = manager
             .acquire_token_with_lease(
                 "claude",
@@ -8723,17 +8677,35 @@ mod tests {
                 fp_oversize,
             )
             .await
-            .expect("3rd >200KB request must pre-unbind and switch to cold account without 429");
-        assert_ne!(
+            .expect("3rd >200KB request in same sticky session must stay pinned on first_acc");
+        assert_eq!(
             acq3.account_id, first_acc,
-            "3rd >200KB request must switch away from overheated account"
+            "3rd >200KB request in same sticky session must stay on first_acc to prevent mid-conversation 403"
         );
         assert_eq!(
             manager.session_accounts.get("client-session-alpha").map(|v| v.clone()),
-            Some(acq3.account_id.clone()),
-            "session must re-bind to the new cold account"
+            Some(first_acc.clone()),
+            "session must remain bound to first_acc"
         );
         acq3.lease_guard.complete();
+        manager.pacer.test_clear_slot_cooldowns(&first_acc);
+
+        // 全新会话 (client-session-beta) 必须避开已过热的 first_acc，选往另一个冷账号
+        let mut acq_new_sess = manager
+            .acquire_token_with_lease(
+                "claude",
+                false,
+                Some("client-session-beta"),
+                "claude-sonnet-4-5-20250929",
+                fp_oversize,
+            )
+            .await
+            .expect("new session >200KB request must route to cold account");
+        assert_ne!(
+            acq_new_sess.account_id, first_acc,
+            "new session must still avoid overheated first_acc"
+        );
+        acq_new_sess.lease_guard.complete();
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

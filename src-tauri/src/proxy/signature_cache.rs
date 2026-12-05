@@ -58,6 +58,15 @@ pub struct SignatureCache {
 
     /// Layer 4: Session ID -> Assistant Reasoning Text History
     session_reasonings: Mutex<LruCache<String, CacheEntry<Vec<String>>>>,
+
+    /// Layer 5: Signature -> Originating Account ID (for cross-account signature isolation)
+    signature_owners: Mutex<LruCache<String, CacheEntry<String>>>,
+
+    /// Layer 6: Session ID -> Last Served Account ID (tracks forced cross-account handoffs)
+    session_last_account: Mutex<LruCache<String, CacheEntry<String>>>,
+
+    /// Layer 7: Session ID -> Account ID after a confirmed cross-account switch
+    session_switched_accounts: Mutex<LruCache<String, CacheEntry<String>>>,
 }
 
 impl SignatureCache {
@@ -67,6 +76,9 @@ impl SignatureCache {
             thinking_families: Mutex::new(LruCache::new(NonZeroUsize::new(FAMILY_CACHE_LIMIT).unwrap())),
             session_signatures: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
             session_reasonings: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
+            signature_owners: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
+            session_last_account: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
+            session_switched_accounts: Mutex::new(LruCache::new(NonZeroUsize::new(SESSION_CACHE_LIMIT).unwrap())),
         }
     }
 
@@ -160,6 +172,11 @@ impl SignatureCache {
             return;
         }
 
+        // 自动记录该 signature 的归属账号（由当前服务该 session 的账号决定）
+        if let Some(owner_account_id) = self.get_session_last_account(session_id) {
+            self.cache_signature_owner(&signature, &owner_account_id);
+        }
+
         let mut cache = self.session_signatures.lock();
         if let Some(entry) = cache.get_mut(session_id) {
             // Update timestamp to refresh TTL
@@ -238,6 +255,109 @@ impl SignatureCache {
         // If expired, pop from LRU
         cache.pop(session_id);
         None
+    }
+
+    // ===== Layer 5-7: Cross-Account Signature Ownership & Handoff Tracking =====
+
+    /// 记录某条 thoughtSignature 对应的签发账号 ID
+    pub fn cache_signature_owner(&self, signature: &str, account_id: &str) {
+        if signature.len() < MIN_SIGNATURE_LENGTH || account_id.is_empty() {
+            return;
+        }
+        let mut cache = self.signature_owners.lock();
+        cache.put(
+            signature.to_string(),
+            CacheEntry::new(account_id.to_string()),
+        );
+    }
+
+    /// 查询某条 thoughtSignature 的签发账号 ID
+    pub fn get_signature_owner(&self, signature: &str) -> Option<String> {
+        let mut cache = self.signature_owners.lock();
+        if let Some(entry) = cache.get(signature) {
+            if !entry.is_expired() {
+                return Some(entry.data.clone());
+            }
+        } else {
+            return None;
+        }
+        cache.pop(signature);
+        None
+    }
+
+    /// 查询某会话最近一次服务的账号 ID
+    pub fn get_session_last_account(&self, session_id: &str) -> Option<String> {
+        if session_id.is_empty() {
+            return None;
+        }
+        let mut cache = self.session_last_account.lock();
+        if let Some(entry) = cache.get(session_id) {
+            if !entry.is_expired() {
+                return Some(entry.data.clone());
+            }
+        } else {
+            return None;
+        }
+        cache.pop(session_id);
+        None
+    }
+
+    /// 登记本次会话将由 `account_id` 服务：
+    /// 若该会话此前由另一个账号服务，则自动标记为已发生跨号切换（并清理旧会话级签名缓存），
+    /// 返回该会话是否处于跨号切换状态。
+    pub fn record_session_account(&self, session_id: &str, account_id: &str) -> bool {
+        if session_id.is_empty() || account_id.is_empty() {
+            return false;
+        }
+        let prev = {
+            let mut last_cache = self.session_last_account.lock();
+            let prev = last_cache
+                .get(session_id)
+                .filter(|e| !e.is_expired())
+                .map(|e| e.data.clone());
+            last_cache.put(
+                session_id.to_string(),
+                CacheEntry::new(account_id.to_string()),
+            );
+            prev
+        };
+
+        if let Some(prev_acc) = prev {
+            if prev_acc != account_id {
+                tracing::info!(
+                    "[SignatureCache] Cross-account handoff detected for session {}: {} -> {}; enabling foreign signature sanitization",
+                    session_id,
+                    prev_acc,
+                    account_id
+                );
+                self.delete_session_signature(session_id);
+                let mut switched = self.session_switched_accounts.lock();
+                switched.put(
+                    session_id.to_string(),
+                    CacheEntry::new(account_id.to_string()),
+                );
+                return true;
+            }
+        }
+
+        self.has_session_switched_account(session_id)
+    }
+
+    /// 判断该会话是否曾发生过跨号切换（同号始终返回 false，保证 0 改动）
+    pub fn has_session_switched_account(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let mut cache = self.session_switched_accounts.lock();
+        if let Some(entry) = cache.get(session_id) {
+            if !entry.is_expired() {
+                return true;
+            }
+        } else {
+            return false;
+        }
+        cache.pop(session_id);
+        false
     }
 
     /// Retrieve the thinking signature for a session at a specific message count.
@@ -346,6 +466,9 @@ impl SignatureCache {
         self.thinking_families.lock().clear();
         self.session_signatures.lock().clear();
         self.session_reasonings.lock().clear();
+        self.signature_owners.lock().clear();
+        self.session_last_account.lock().clear();
+        self.session_switched_accounts.lock().clear();
     }
 }
 

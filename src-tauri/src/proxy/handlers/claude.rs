@@ -926,6 +926,17 @@ pub async fn handle_messages(
         // 使用 SessionManager 生成稳定的会话指纹
         let session_id_str =
             crate::proxy::session_manager::SessionManager::extract_session_id(&request_for_body);
+        if let Some((toxic_status, toxic_body)) =
+            crate::proxy::toxic_cache::check_toxic_session(&session_id_str)
+        {
+            tracing::warn!(
+                "[{}] 🚫 [Claude] Fast early rejection on toxic session_id: {}",
+                trace_id,
+                session_id_str
+            );
+            return (toxic_status, [("content-type", "application/json")], toxic_body)
+                .into_response();
+        }
         let session_id = Some(session_id_str.as_str());
 
         let acquired = match token_manager
@@ -1232,7 +1243,7 @@ pub async fn handle_messages(
         // let _trace_id = format!("req_{}", chrono::Utc::now().timestamp_subsec_millis());
 
         let token_obj = token_manager.get_token_by_id(&account_id);
-        let gemini_body = match transform_claude_request_in(
+        let mut gemini_body = match transform_claude_request_in(
             &request_with_mapped,
             &project_id,
             retried_without_thinking,
@@ -1271,6 +1282,12 @@ pub async fn handle_messages(
                     .into_response();
             }
         };
+        crate::proxy::mappers::common_utils::sanitize_foreign_account_signatures(
+            &mut gemini_body,
+            &session_id_str,
+            &account_id,
+            &mapped_model,
+        );
 
         if debug_logger::is_enabled(&debug_cfg) {
             let payload = json!({
@@ -1937,17 +1954,22 @@ pub async fn handle_messages(
 
         // 遇到 403 Forbidden 立即硬熔断：标记反代已禁用、移出可用号池并持久化，彻底禁止任何重试，立刻返回响应
         if status_code == 403 {
-            // [TOXIC CACHE] 若包含 TOS_VIOLATION 或 disabled，记录毒丸指纹 1800 秒，严禁重试换号
-            let is_tos_or_disabled = error_text.contains("TOS_VIOLATION")
-                || error_text.to_uppercase().contains("TOS_VIOLATION")
-                || error_text.contains("disabled")
-                || error_text.to_lowercase().contains("disabled");
+            // [TOXIC CACHE] 若包含 TOS_VIOLATION 或 disabled，同时记录请求指纹与会话级毒丸熔断 1800 秒，严禁重试换号
+            let is_tos_or_disabled =
+                crate::proxy::toxic_cache::is_tos_or_disabled_error(&error_text);
             if is_tos_or_disabled {
                 crate::proxy::toxic_cache::record_toxic(&toxic_fp, 403, error_text.clone(), 1800);
+                crate::proxy::toxic_cache::record_toxic_session(
+                    &session_id_str,
+                    403,
+                    error_text.clone(),
+                    1800,
+                );
                 let fp_prefix = if toxic_fp.len() >= 12 { &toxic_fp[..12] } else { &toxic_fp };
                 tracing::warn!(
-                    "🚫 [ToxicCache] Recorded toxic payload for Claude (fingerprint: {}): TOS_VIOLATION / disabled detected",
-                    fp_prefix
+                    "🚫 [ToxicCache] Recorded toxic payload & session for Claude (fingerprint: {}, session: {}): TOS_VIOLATION / disabled detected",
+                    fp_prefix,
+                    session_id_str
                 );
             }
             if let Err(e) = token_manager.set_forbidden(&account_id, &error_text).await {

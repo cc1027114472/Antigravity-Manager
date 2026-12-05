@@ -157,6 +157,73 @@ pub fn record_toxic(fingerprint: &str, status: u16, error_body: String, ttl_secs
     }
 }
 
+/// 判断 403 错误文本是否属于 TOS_VIOLATION / 账号被禁用类毒丸错误（排除 VALIDATION_REQUIRED 验证码类错误）
+pub fn is_tos_or_disabled_error(error_text: &str) -> bool {
+    let lower = error_text.to_lowercase();
+    lower.contains("tos_violation") || lower.contains("disabled")
+}
+
+/// 生成会话级毒丸缓存 Key
+fn session_toxic_key(session_id: &str) -> String {
+    format!("session:{}", session_id)
+}
+
+/// 检查会话是否命中近 30 分钟内触发过 403 TOS_VIOLATION 的会话级毒丸熔断
+pub fn check_toxic_session(session_id: &str) -> Option<(StatusCode, String)> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let key = session_toxic_key(sid);
+    let now = chrono::Utc::now().timestamp();
+    if let Some(entry) = TOXIC_CACHE.get(&key) {
+        if entry.expired_at > now {
+            tracing::warn!(
+                "🛑 [ToxicCache] Session {} hit session-level toxic circuit breaker (TTL left: {}s), rejecting locally before acquiring any account",
+                sid,
+                entry.expired_at - now
+            );
+            let code = StatusCode::from_u16(entry.status).unwrap_or(StatusCode::FORBIDDEN);
+            return Some((code, entry.error_body.clone()));
+        }
+    }
+    TOXIC_CACHE.remove_if(&key, |_, entry| entry.expired_at <= now);
+    None
+}
+
+/// 记录触发 403 TOS_VIOLATION / disabled 的会话级毒丸熔断（默认 TTL 1800s），
+/// 防止用户在原对话中追加“继续/同意”绕过整包 SHA-256 指纹后继续毒杀下一个健康账号
+pub fn record_toxic_session(session_id: &str, status: u16, error_body: String, ttl_secs: u64) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let ttl = if ttl_secs == 0 {
+        DEFAULT_TOXIC_TTL_SECS
+    } else {
+        ttl_secs
+    };
+    let expired_at = now + ttl as i64;
+    let key = session_toxic_key(sid);
+    tracing::warn!(
+        "☣️ [ToxicCache] Session-level poison circuit breaker recorded! Session: {}, TTL: {}s. Follow-up turns in this session will be rejected locally.",
+        sid,
+        ttl
+    );
+    TOXIC_CACHE.insert(
+        key,
+        ToxicEntry {
+            status,
+            error_body,
+            expired_at,
+        },
+    );
+    if let Some(path) = toxic_cache_path() {
+        save_toxic_cache_to_path(&path, &TOXIC_CACHE, now);
+    }
+}
+
 /// 检查同一请求指纹是否因累计 4 次 503 处于本地冷却拦截窗口中
 /// 若处于冷却期，返回 `Some((剩余冷却秒数, 最近一次 503 响应体))`
 pub fn check_request_503_cooldown(fingerprint: &str) -> Option<(u64, String)> {
@@ -353,5 +420,29 @@ mod tests {
         assert_eq!(restored, 1);
         assert!(dst.contains_key("active_fp"));
         assert!(!dst.contains_key("expired_fp"));
+    }
+
+    #[test]
+    fn test_session_toxic_circuit_breaker_and_validation_exemption() {
+        assert!(is_tos_or_disabled_error(
+            r#"{"error":{"message":"TOS_VIOLATION: Account suspended"}}"#
+        ));
+        assert!(is_tos_or_disabled_error("Gemini has been disabled in this account"));
+        assert!(!is_tos_or_disabled_error(
+            r#"{"error":{"message":"VALIDATION_REQUIRED: please verify your account"}}"#
+        ));
+
+        let sid = "sid-test-session-poison-1234";
+        TOXIC_CACHE.remove(&session_toxic_key(sid));
+        assert!(check_toxic_session(sid).is_none());
+
+        record_toxic_session(sid, 403, "TOS_VIOLATION".to_string(), 1800);
+        let hit = check_toxic_session(sid).expect("session circuit breaker should hit");
+        assert_eq!(hit.0, StatusCode::FORBIDDEN);
+        assert_eq!(hit.1, "TOS_VIOLATION");
+
+        // 新会话不受影响
+        assert!(check_toxic_session("sid-other-healthy-session").is_none());
+        TOXIC_CACHE.remove(&session_toxic_key(sid));
     }
 }
