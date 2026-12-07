@@ -130,6 +130,106 @@
             "thinking_budget": 32768,
             "is_thinking": true
         },
+        "gemini-4-hydrogen-sonar": {
+            "max_output_tokens": 65536,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-hydrogen-high": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-hydrogen-medium": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-hydrogen-low": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-hydrogen-xhigh": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-hydrogen-tiered-high": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-hydrogen-tiered-xhigh": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-carbon-high": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-carbon-medium": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-carbon-low": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-carbon-disabled": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 0,
+            "is_thinking": false
+        },
+        "gemini-4-neon-high": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-neon-medium": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-neon-low": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-4-neon-xhigh": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-flash-worker-agy": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-pro-orchestrator": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-pro-orchestrator-argon": {
+            "max_output_tokens": 65536,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-pro-orchestrator-g1-pro": {
+            "max_output_tokens": 65536,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
+        "gemini-pro-orchestrator-neon": {
+            "max_output_tokens": 262144,
+            "thinking_budget": 32768,
+            "is_thinking": true
+        },
         "gpt-oss-120b-medium": {
             "max_output_tokens": 32768,
             "thinking_budget": 8192,

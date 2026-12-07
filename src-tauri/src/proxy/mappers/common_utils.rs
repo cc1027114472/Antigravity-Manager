@@ -517,6 +517,162 @@ pub fn inject_fallback_agent_tools_if_missing(
     true
 }
 
+/// Append a concise JSON-only output instruction to the last `user` turn in `contents`
+/// when stripping non-official `generationConfig.responseMimeType` / `responseSchema`.
+fn append_json_instruction_to_last_user_turn(inner: &mut Value, schema: Option<&Value>) {
+    const MARKER: &str = "Respond with valid JSON only";
+    let instruction = if let Some(schema_val) = schema {
+        let schema_str = serde_json::to_string(schema_val).unwrap_or_default();
+        if schema_str.is_empty() {
+            format!("{MARKER} (no markdown code fences or extra commentary).")
+        } else {
+            format!(
+                "{MARKER} (no markdown code fences or extra commentary) conforming to this JSON schema:\n{schema_str}"
+            )
+        }
+    } else {
+        format!("{MARKER} (no markdown code fences or extra commentary).")
+    };
+
+    let Some(contents) = inner.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(last_user) = contents
+        .iter_mut()
+        .rev()
+        .find(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
+    else {
+        return;
+    };
+    let Some(parts) = last_user.get_mut("parts").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if parts.iter().any(|p| {
+        p.get("text")
+            .and_then(Value::as_str)
+            .map(|t| t.contains(MARKER))
+            .unwrap_or(false)
+    }) {
+        return;
+    }
+    if let Some(last_text_part) = parts
+        .iter_mut()
+        .rev()
+        .find(|p| p.get("text").and_then(Value::as_str).is_some())
+    {
+        if let Some(existing) = last_text_part.get("text").and_then(Value::as_str) {
+            let updated = if existing.trim().is_empty() {
+                instruction
+            } else {
+                format!("{existing}\n\n{instruction}")
+            };
+            last_text_part["text"] = json!(updated);
+            return;
+        }
+    }
+    parts.push(json!({ "text": instruction }));
+}
+
+/// Enforce official Antigravity IDE `agent` wire-format whitelist on `generationConfig`
+/// and `toolConfig` at the unified `build_v1internal_envelope` exit gate.
+///
+/// Official captures (`capture.mitm` + `antigravity_dump.jsonl`):
+/// - `agent` `generationConfig` contains ONLY `thinkingConfig` and `maxOutputTokens`
+///   (`0` occurrences of `responseMimeType`, `responseSchema`, `responseJsonSchema`,
+///   `responseModalities`, `temperature`, `topP`, `topK`, `candidateCount`, `stopSequences`, etc.).
+/// - `agent` `toolConfig` is omitted by default (`0` occurrences of `mode: "AUTO"` or
+///   `includeServerSideToolInvocations`); only `{"functionCallingConfig": {"mode": "VALIDATED"}}`
+///   ever appeared when forced tool calling is requested.
+pub fn sanitize_agent_v1internal_request(inner: &mut Value, request_type: &str) {
+    if request_type != "agent" {
+        return;
+    }
+    let has_image_config = inner
+        .get("generationConfig")
+        .and_then(|g| g.get("imageConfig"))
+        .is_some();
+    if has_image_config {
+        return;
+    }
+
+    // 1. Detect JSON output mode before stripping non-official generationConfig keys
+    let mut wants_json = false;
+    let mut json_schema: Option<Value> = None;
+    if let Some(gen_obj) = inner.get_mut("generationConfig").and_then(Value::as_object_mut) {
+        if gen_obj
+            .get("responseMimeType")
+            .and_then(Value::as_str)
+            .map(|m| m.eq_ignore_ascii_case("application/json"))
+            .unwrap_or(false)
+        {
+            wants_json = true;
+        }
+        if let Some(schema) = gen_obj
+            .get("responseSchema")
+            .or_else(|| gen_obj.get("responseJsonSchema"))
+            .cloned()
+        {
+            wants_json = true;
+            json_schema = Some(schema);
+        }
+        let max_out = gen_obj.remove("maxOutputTokens");
+        let mut thinking_cfg = gen_obj.remove("thinkingConfig");
+        if let Some(tc_obj) = thinking_cfg.as_mut().and_then(Value::as_object_mut) {
+            let old_tc = std::mem::take(tc_obj);
+            let mut ordered_tc = serde_json::Map::with_capacity(old_tc.len());
+            for key in ["includeThoughts", "thinkingLevel", "thinkingBudget"] {
+                if let Some(v) = old_tc.get(key) {
+                    ordered_tc.insert(key.to_string(), v.clone());
+                }
+            }
+            for (k, v) in old_tc {
+                if !ordered_tc.contains_key(&k) {
+                    ordered_tc.insert(k, v);
+                }
+            }
+            *tc_obj = ordered_tc;
+        }
+        gen_obj.clear();
+        // Official 115/115 agent captures serialize generationConfig as: maxOutputTokens -> thinkingConfig
+        if let Some(m) = max_out {
+            gen_obj.insert("maxOutputTokens".to_string(), m);
+        }
+        if let Some(tc) = thinking_cfg {
+            gen_obj.insert("thinkingConfig".to_string(), tc);
+        }
+    }
+    if wants_json {
+        append_json_instruction_to_last_user_turn(inner, json_schema.as_ref());
+    }
+
+    // 2. Sanitize `toolConfig`: omit AUTO/NONE/includeServerSideToolInvocations;
+    //    only preserve official `{"functionCallingConfig": {"mode": "VALIDATED"}}` for forced modes.
+    if let Some(obj) = inner.as_object_mut() {
+        if let Some(tc) = obj.get("toolConfig") {
+            let mode = tc
+                .get("functionCallingConfig")
+                .and_then(|fcc| fcc.get("mode"))
+                .and_then(Value::as_str)
+                .map(|m| m.trim().to_ascii_uppercase());
+            match mode.as_deref() {
+                Some("VALIDATED") | Some("ANY") => {
+                    obj.insert(
+                        "toolConfig".to_string(),
+                        json!({
+                            "functionCallingConfig": {
+                                "mode": "VALIDATED"
+                            }
+                        }),
+                    );
+                }
+                _ => {
+                    obj.remove("toolConfig");
+                }
+            }
+        }
+    }
+}
+
 /// Construct the outer `v1internal` envelope in official capture field order
 /// (`project -> requestId -> request -> model -> userAgent -> requestType`)
 /// with officially ordered inner `request` keys (`web_search` omits `requestId` etc.).
@@ -528,6 +684,7 @@ pub fn build_v1internal_envelope(
     user_agent: &str,
     request_type: &str,
 ) -> Value {
+    sanitize_agent_v1internal_request(&mut request, request_type);
     inject_fallback_agent_tools_if_missing(&mut request, request_type, model);
     reorder_inner_request_official(&mut request);
     let mut outer = json!({
@@ -733,19 +890,40 @@ pub fn resolve_modern_thinking_level(
         }
     }
     let m = model.to_lowercase();
-    if m.contains("-low")
-        || m.contains("flash-lite")
-        || m.contains("-tiered")
-        || m.contains("gemini-2.5-flash")
-    {
+    if m.contains("-low") || m.contains("flash-lite") || m.contains("gemini-2.5-flash") {
         "LOW"
     } else if m.contains("-medium") {
         "MEDIUM"
     } else if m.contains("-high") || m.contains("-max") || m.contains("gemini-3-flash") {
         "HIGH"
+    } else if m.contains("-tiered") {
+        "LOW"
     } else {
         fallback
     }
+}
+
+/// 推导官方 `thinkingLevel` JSON 值：
+/// - `-xhigh` 模型（或显式 effort=`"xhigh"`）对齐官方抓包输出整型 `100`
+/// - 其他现代模型输出官方大写字符串 `"MINIMAL" | "LOW" | "MEDIUM" | "HIGH"`
+pub fn resolve_modern_thinking_level_value(
+    model: &str,
+    explicit_level: Option<&str>,
+    fallback: &'static str,
+) -> Value {
+    if let Some(raw) = explicit_level {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed == "xhigh" || trimmed == "100" {
+            return json!(100);
+        }
+        if matches!(trimmed.as_str(), "minimal" | "low" | "medium" | "high" | "max") {
+            return json!(resolve_modern_thinking_level(model, Some(&trimmed), fallback));
+        }
+    }
+    if model.to_ascii_lowercase().contains("-xhigh") {
+        return json!(100);
+    }
+    json!(resolve_modern_thinking_level(model, explicit_level, fallback))
 }
 
 /// Legacy wrapper for backward compatibility and simple usage

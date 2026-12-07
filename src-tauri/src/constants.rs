@@ -196,8 +196,8 @@ pub static CURRENT_VERSION: LazyLock<String> = LazyLock::new(|| {
 /// Known valid Google language_server build versions and Piper changelist numbers.
 /// Extracted from official binary distributions.
 pub const VALID_AIDEV_VERSIONS: &[(&str, &str)] = &[
-    ("2.31.0", "1017595969"),
-    ("2.29.0", "1013060670"),
+    ("2.35.2", "1029311855"),
+    ("2.33.0", "1023160026"),
 ];
 
 /// Known valid OS and architecture pairs for Go runtime.
@@ -210,7 +210,7 @@ pub const VALID_AIDEV_PLATFORMS: &[(&str, &str)] = &[
 /// If account_id is None or empty, returns the default stable client UA.
 pub fn get_account_user_agent(account_id: Option<&str>) -> String {
     let Some(id) = account_id.filter(|s| !s.is_empty()) else {
-        return "antigravity/hub/2.29.0 (aidev_client; os_type=windows; arch=amd64; cl=1013060670)".to_string();
+        return "antigravity/hub/2.35.2 (aidev_client; os_type=windows; arch=amd64; cl=1029311855)".to_string();
     };
 
     // Deterministic 64-bit FNV-1a hash of account_id

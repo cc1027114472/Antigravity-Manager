@@ -46,6 +46,29 @@ pub fn resolve_official_model_enum(model: &str) -> &'static str {
         ("gemini-4-argon-low", "MODEL_PLACEHOLDER_M419"),
         ("gemini-4-argon-medium", "MODEL_PLACEHOLDER_M418"),
         ("gemini-4-argon", "MODEL_PLACEHOLDER_M417"),
+        ("gemini-4-hydrogen-sonar", "MODEL_PLACEHOLDER_M578"),
+        ("gemini-4-hydrogen-tiered-xhigh", "MODEL_PLACEHOLDER_M531"),
+        ("gemini-4-hydrogen-tiered-high", "MODEL_PLACEHOLDER_M530"),
+        ("gemini-4-hydrogen-xhigh", "MODEL_PLACEHOLDER_M528"),
+        ("gemini-4-hydrogen-low", "MODEL_PLACEHOLDER_M527"),
+        ("gemini-4-hydrogen-medium", "MODEL_PLACEHOLDER_M526"),
+        ("gemini-4-hydrogen-high", "MODEL_PLACEHOLDER_M525"),
+        ("gemini-4-hydrogen", "MODEL_PLACEHOLDER_M525"),
+        ("gemini-4-carbon-disabled", "MODEL_PLACEHOLDER_M670"),
+        ("gemini-4-carbon-low", "MODEL_PLACEHOLDER_M438"),
+        ("gemini-4-carbon-medium", "MODEL_PLACEHOLDER_M437"),
+        ("gemini-4-carbon-high", "MODEL_PLACEHOLDER_M427"),
+        ("gemini-4-carbon", "MODEL_PLACEHOLDER_M427"),
+        ("gemini-4-neon-xhigh", "MODEL_PLACEHOLDER_M535"),
+        ("gemini-4-neon-low", "MODEL_PLACEHOLDER_M534"),
+        ("gemini-4-neon-medium", "MODEL_PLACEHOLDER_M533"),
+        ("gemini-4-neon-high", "MODEL_PLACEHOLDER_M532"),
+        ("gemini-4-neon", "MODEL_PLACEHOLDER_M532"),
+        ("gemini-flash-worker-agy", "MODEL_PLACEHOLDER_M669"),
+        ("gemini-pro-orchestrator-argon", "MODEL_PLACEHOLDER_M681"),
+        ("gemini-pro-orchestrator-g1-pro", "MODEL_PLACEHOLDER_M668"),
+        ("gemini-pro-orchestrator-neon", "MODEL_PLACEHOLDER_M537"),
+        ("gemini-pro-orchestrator", "MODEL_PLACEHOLDER_M667"),
         ("gemini-3.5-flash", "MODEL_PLACEHOLDER_M198"),
         ("gemini-3.1-flash-image", "MODEL_PLACEHOLDER_M21"),
         ("-image", "MODEL_PLACEHOLDER_M21"),
@@ -92,7 +115,8 @@ pub fn generate_official_request_id_and_labels(
     let lower = final_model.to_lowercase();
     let is_claude = lower.contains("claude");
     let is_non_gemini = !lower.contains("gemini");
-    let model_enum = resolve_official_model_enum(final_model);
+    let model_enum = crate::proxy::model_specs::get_dynamic_model_enum(final_model)
+        .unwrap_or_else(|| resolve_official_model_enum(final_model).to_string());
 
     let request_id = format!("agent/{}/{}/{}/{}", cascade_uuid, ts, trajectory_uuid, step);
     let mut labels_map = serde_json::Map::new();

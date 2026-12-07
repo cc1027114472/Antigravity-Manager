@@ -829,7 +829,7 @@ pub fn transform_openai_request(
                     .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.as_deref()))
                     .or(tb_config.effort.as_deref());
 
-                let level = crate::proxy::mappers::common_utils::resolve_modern_thinking_level(
+                let level = crate::proxy::mappers::common_utils::resolve_modern_thinking_level_value(
                     mapped_model,
                     effort_str,
                     "HIGH",
@@ -900,19 +900,10 @@ pub fn transform_openai_request(
         }
     }
 
-    // [FIX] Cap maxOutputTokens to prevent 400 Invalid Argument
+    // [FIX] Cap maxOutputTokens to prevent 400 Invalid Argument (aligned with model_specs dynamic/static limits)
     if let Some(val) = gen_config["maxOutputTokens"].as_i64() {
-        let model_lower = mapped_model.to_lowercase();
-        let safe_limit = if model_lower.contains("claude-sonnet-5")
-            || model_lower.contains("claude-opus-5")
-            || model_lower.contains("claude-5")
-        {
-            128000
-        } else if model_lower.contains("claude") {
-            64000
-        } else {
-            65536
-        };
+        let safe_limit =
+            crate::proxy::model_specs::get_max_output_tokens(mapped_model, token) as i64;
         if val > safe_limit {
             tracing::warn!(
                 "[Generation-Config] Capping maxOutputTokens from {} to {} to prevent 400 Invalid Argument",

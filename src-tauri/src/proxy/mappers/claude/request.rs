@@ -1948,17 +1948,18 @@ fn build_generation_config(
             .or_else(|| claude_req.thinking.as_ref().and_then(|t| t.effort.as_ref()));
 
         if is_modern || (should_use_adaptive && lower_mapped.contains("claude")) {
-            let mapped_level = crate::proxy::mappers::common_utils::resolve_modern_thinking_level(
-                mapped_model,
-                effort.map(|s| s.as_str()),
-                "HIGH",
-            );
+            let mapped_level =
+                crate::proxy::mappers::common_utils::resolve_modern_thinking_level_value(
+                    mapped_model,
+                    effort.map(|s| s.as_str()),
+                    "HIGH",
+                );
             tracing::debug!(
                 "[Claude-Request] Mapping to thinkingLevel: {} for model {}",
                 mapped_level,
                 mapped_model
             );
-            thinking_config["thinkingLevel"] = json!(mapped_level);
+            thinking_config["thinkingLevel"] = mapped_level;
             // Models using thinkingLevel must NOT have thinkingBudget to avoid 400
             thinking_config
                 .as_object_mut()
@@ -2100,10 +2101,8 @@ fn build_generation_config(
     }
 
     if let Some(val) = final_max_tokens {
-        let is_claude_5 = model_lower.contains("claude-sonnet-5")
-            || model_lower.contains("claude-opus-5")
-            || model_lower.contains("claude-5");
-        let safe_limit = if is_claude_5 { 128000 } else { 65536 };
+        let safe_limit =
+            crate::proxy::model_specs::get_max_output_tokens(mapped_model, token) as i64;
         if val > safe_limit {
             tracing::warn!(
                 "[Generation-Config] Capping maxOutputTokens from {} to {} to prevent 400 Invalid Argument",

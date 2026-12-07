@@ -372,7 +372,7 @@ pub fn wrap_request_v2(
 
                 if is_modern_thinking {
                     let default_level =
-                        crate::proxy::mappers::common_utils::resolve_modern_thinking_level(
+                        crate::proxy::mappers::common_utils::resolve_modern_thinking_level_value(
                             final_model_name,
                             None,
                             "MEDIUM",
@@ -412,18 +412,25 @@ pub fn wrap_request_v2(
 
         if let Some(thinking_config) = gen_config.get_mut("thinkingConfig") {
             if is_modern_thinking {
-                // 现代模型：确保使用大写 thinkingLevel (MINIMAL, LOW, MEDIUM, HIGH)，并且不能同时发送 thinkingBudget
-                let explicit = thinking_config
-                    .get("thinkingLevel")
-                    .and_then(|v| v.as_str());
-                let level = crate::proxy::mappers::common_utils::resolve_modern_thinking_level(
-                    final_model_name,
-                    explicit,
-                    "MEDIUM",
-                );
+                // 现代模型：-xhigh 输出整型 100，其余输出大写 thinkingLevel (MINIMAL/LOW/MEDIUM/HIGH)，且不发送 thinkingBudget
+                let explicit_owned = thinking_config.get("thinkingLevel").and_then(|v| {
+                    if let Some(s) = v.as_str() {
+                        Some(s.to_string())
+                    } else if v.as_u64() == Some(100) {
+                        Some("xhigh".to_string())
+                    } else {
+                        None
+                    }
+                });
+                let level =
+                    crate::proxy::mappers::common_utils::resolve_modern_thinking_level_value(
+                        final_model_name,
+                        explicit_owned.as_deref(),
+                        "MEDIUM",
+                    );
 
                 if let Some(tc) = thinking_config.as_object_mut() {
-                    tc.insert("thinkingLevel".to_string(), json!(level));
+                    tc.insert("thinkingLevel".to_string(), level);
                     tc.insert("includeThoughts".to_string(), json!(true));
                     tc.remove("thinkingBudget");
                 }
@@ -532,7 +539,9 @@ pub fn wrap_request_v2(
                 let budget = budget_i64 as u64;
                 if is_adaptive {
                     if current_max.map_or(true, |m| m <= budget) {
-                        gen_config.insert("maxOutputTokens".to_string(), json!(131072));
+                        let default_max =
+                            crate::proxy::model_specs::get_max_output_tokens(final_model_name, token);
+                        gen_config.insert("maxOutputTokens".to_string(), json!(default_max));
                     }
                 } else {
                     let min_required_max = budget + 8192;
@@ -546,7 +555,9 @@ pub fn wrap_request_v2(
                 }
             } else if is_adaptive {
                 if current_max.is_none() && !omit_default_max {
-                    gen_config.insert("maxOutputTokens".to_string(), json!(131072));
+                    let default_max =
+                        crate::proxy::model_specs::get_max_output_tokens(final_model_name, token);
+                    gen_config.insert("maxOutputTokens".to_string(), json!(default_max));
                 }
             }
         }
@@ -2208,7 +2219,7 @@ mod tests {
                     "parameters": { "type": "object", "properties": {} }
                 }]
             }],
-            "toolConfig": { "functionCallingConfig": { "mode": "AUTO" } }
+            "toolConfig": { "functionCallingConfig": { "mode": "VALIDATED" } }
         });
         let wrapped = wrap_request(
             &body,
@@ -2305,5 +2316,394 @@ mod tests {
                 "generationConfig"
             ]
         );
+    }
+
+    #[test]
+    fn test_replay_186_hydrogen_sonar_json_mode_no_tools() {
+        // 1:1 replay of 186 node id=3b6197ee:
+        // Gemini native request, gemini-4-hydrogen-sonar, single-turn, no tools,
+        // generationConfig: {"responseMimeType": "application/json"}, omitted maxOutputTokens.
+        let body = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": "Extract product modules from the specification." }]
+            }],
+            "generationConfig": {
+                "responseMimeType": "application/json"
+            }
+        });
+
+        let wrapped = wrap_request(
+            &body,
+            "proj-186-replay",
+            "gemini-4-hydrogen-sonar",
+            None,
+            Some("sess-3b6197ee"),
+            None,
+        );
+
+        let inner = &wrapped["request"];
+        assert_eq!(wrapped["model"], "gemini-4-hydrogen-sonar");
+        assert_eq!(wrapped["requestType"], "agent");
+        // 14 official IDE fallback tools injected
+        assert_eq!(inner["tools"].as_array().unwrap().len(), 14);
+        // Official model_enum for gemini-4-hydrogen-sonar
+        assert_eq!(inner["labels"]["model_enum"], "MODEL_PLACEHOLDER_M578");
+        // generationConfig strictly whitelisted & ordered {maxOutputTokens, thinkingConfig}
+        let gen_obj = inner["generationConfig"].as_object().unwrap();
+        assert!(gen_obj.get("responseMimeType").is_none());
+        let gen_keys: Vec<&str> = gen_obj.keys().map(String::as_str).collect();
+        assert_eq!(gen_keys, vec!["maxOutputTokens", "thinkingConfig"]);
+        let tc_keys: Vec<&str> = gen_obj["thinkingConfig"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(tc_keys, vec!["includeThoughts", "thinkingLevel"]);
+        assert_eq!(gen_obj["maxOutputTokens"], 65536);
+        assert_eq!(gen_obj["thinkingConfig"]["includeThoughts"], true);
+        // JSON output instruction preserved on user prompt
+        let user_text = inner["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(user_text.contains("Respond with valid JSON only"));
+    }
+
+    #[test]
+    fn test_replay_186_dec05_toolconfig_auto_and_cross_account_handoff() {
+        // Replay of 154.44.1.151 request carrying non-official toolConfig + foreign account thoughtSignature
+        let mut body = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "<compacted-summary>previous turns</compacted-summary>\nContinue task." }] },
+                {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Account A private reasoning", "thought": true, "thoughtSignature": "Zm9yZWlnbl9zaWdfYQ==" },
+                        { "functionCall": { "name": "list_dir", "args": { "path": "." } }, "thoughtSignature": "Zm9yZWlnbl9zaWdfYQ==" }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        { "functionResponse": { "name": "list_dir", "response": { "result": "ok" } } }
+                    ]
+                }
+            ],
+            "tools": [{
+                "functionDeclarations": [{
+                    "name": "list_dir",
+                    "description": "List dir",
+                    "parameters": { "type": "object", "properties": {} }
+                }]
+            }],
+            "toolConfig": {
+                "functionCallingConfig": { "mode": "AUTO" },
+                "includeServerSideToolInvocations": true
+            }
+        });
+
+        // Prompt sanitizer strips <compacted-summary>
+        crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(&mut body);
+        let mut wrapped = wrap_request(
+            &body,
+            "proj-186-replay",
+            "gemini-4-hydrogen-medium",
+            None,
+            Some("sess-dec05"),
+            None,
+        );
+        // Simulate handoff to Account B: sanitize foreign thought & thoughtSignature
+        let replaced =
+            crate::proxy::mappers::common_utils::sanitize_foreign_account_signatures(
+                &mut wrapped,
+                "sess-dec05",
+                "account-b",
+                "gemini-4-hydrogen-medium",
+            );
+
+        let inner = &wrapped["request"];
+        assert!(replaced > 0);
+        // toolConfig with AUTO + includeServerSideToolInvocations must be stripped completely
+        assert!(inner.get("toolConfig").is_none());
+        // Account A thought: true stripped; functionCall signature replaced with official base64 sentinel
+        let model_parts = inner["contents"][1]["parts"].as_array().unwrap();
+        assert!(model_parts.iter().all(|p| p.get("thought") != Some(&json!(true))));
+        let fc_part = model_parts
+            .iter()
+            .find(|p| p.get("functionCall").is_some())
+            .expect("functionCall part must be preserved");
+        assert_eq!(
+            fc_part["thoughtSignature"],
+            crate::proxy::mappers::common_utils::SKIP_THOUGHT_SIGNATURE_VALIDATOR
+        );
+        // Official model_enum & 262144 maxOutputTokens for gemini-4-hydrogen-medium
+        assert_eq!(inner["labels"]["model_enum"], "MODEL_PLACEHOLDER_M526");
+        assert_eq!(inner["generationConfig"]["maxOutputTokens"], 262144);
+    }
+
+    #[test]
+    fn test_replay_openai_json_object_no_tools_carbon_medium() {
+        let req: crate::proxy::mappers::openai::OpenAIRequest = serde_json::from_value(json!({
+            "model": "gemini-4-carbon-medium",
+            "messages": [
+                { "role": "user", "content": "Return {\"status\": \"ok\"}" }
+            ],
+            "response_format": { "type": "json_object" },
+            "max_tokens": 262144
+        }))
+        .unwrap();
+
+        let (out, _, _, _) = crate::proxy::mappers::openai::transform_openai_request(
+            &req,
+            "proj-openai-json",
+            "gemini-4-carbon-medium",
+            None,
+        );
+
+        let inner = &out["request"];
+        assert_eq!(inner["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(inner["labels"]["model_enum"], "MODEL_PLACEHOLDER_M437");
+        let gen_obj = inner["generationConfig"].as_object().unwrap();
+        assert!(gen_obj.get("responseMimeType").is_none());
+        assert!(gen_obj.keys().all(|k| k == "thinkingConfig" || k == "maxOutputTokens"));
+        assert_eq!(gen_obj["maxOutputTokens"], 262144);
+        let user_text = inner["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(user_text.contains("Respond with valid JSON only"));
+    }
+
+    #[test]
+    fn test_replay_xhigh_thinking_level_across_all_three_protocols() {
+        // 1. Gemini protocol
+        let gem = wrap_request(
+            &json!({ "contents": [{ "role": "user", "parts": [{ "text": "Solve" }] }] }),
+            "proj-xhigh",
+            "gemini-4-neon-xhigh",
+            None,
+            Some("sess-xhigh-gem"),
+            None,
+        );
+        assert_eq!(gem["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], 100);
+        assert_eq!(gem["request"]["generationConfig"]["maxOutputTokens"], 262144);
+        assert_eq!(gem["request"]["labels"]["model_enum"], "MODEL_PLACEHOLDER_M535");
+
+        // Tiered-high vs tiered-xhigh suffix disambiguation
+        let tiered_high = wrap_request(
+            &json!({ "contents": [{ "role": "user", "parts": [{ "text": "Solve" }] }] }),
+            "proj-th",
+            "gemini-4-hydrogen-tiered-high",
+            None,
+            Some("sess-th"),
+            None,
+        );
+        assert_eq!(tiered_high["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH");
+        assert_eq!(tiered_high["request"]["labels"]["model_enum"], "MODEL_PLACEHOLDER_M530");
+
+        let tiered_xhigh = wrap_request(
+            &json!({ "contents": [{ "role": "user", "parts": [{ "text": "Solve" }] }] }),
+            "proj-txh",
+            "gemini-4-hydrogen-tiered-xhigh",
+            None,
+            Some("sess-txh"),
+            None,
+        );
+        assert_eq!(tiered_xhigh["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], 100);
+        assert_eq!(tiered_xhigh["request"]["labels"]["model_enum"], "MODEL_PLACEHOLDER_M531");
+
+        // 2. OpenAI protocol
+        let oai_req: crate::proxy::mappers::openai::OpenAIRequest = serde_json::from_value(json!({
+            "model": "gemini-4-neon-xhigh",
+            "messages": [{ "role": "user", "content": "Solve" }],
+            "max_tokens": 262144
+        }))
+        .unwrap();
+        let (oai, _, _, _) = crate::proxy::mappers::openai::transform_openai_request(
+            &oai_req,
+            "proj-xhigh",
+            "gemini-4-neon-xhigh",
+            None,
+        );
+        assert_eq!(oai["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], 100);
+        assert_eq!(oai["request"]["generationConfig"]["maxOutputTokens"], 262144);
+        assert_eq!(oai["request"]["labels"]["model_enum"], "MODEL_PLACEHOLDER_M535");
+
+        // 3. Claude protocol
+        let claude_req: crate::proxy::mappers::claude::ClaudeRequest = serde_json::from_value(json!({
+            "model": "gemini-4-neon-xhigh",
+            "max_tokens": 262144,
+            "thinking": { "type": "enabled", "budget_tokens": 16000 },
+            "messages": [{ "role": "user", "content": "Solve" }]
+        }))
+        .unwrap();
+        let claude = crate::proxy::mappers::claude::transform_claude_request_in(
+            &claude_req,
+            "proj-xhigh",
+            false,
+            None,
+            "gemini-4-neon-xhigh",
+            None,
+        )
+        .unwrap();
+        assert_eq!(claude["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], 100);
+        assert_eq!(claude["request"]["generationConfig"]["maxOutputTokens"], 262144);
+        assert_eq!(claude["request"]["labels"]["model_enum"], "MODEL_PLACEHOLDER_M535");
+    }
+
+    #[test]
+    fn test_replay_forced_tool_choice_validated_only() {
+        let gem = wrap_request(
+            &json!({
+                "contents": [{ "role": "user", "parts": [{ "text": "Run tool" }] }],
+                "tools": [{
+                    "functionDeclarations": [{
+                        "name": "ping",
+                        "description": "Ping",
+                        "parameters": { "type": "object", "properties": {} }
+                    }]
+                }],
+                "toolConfig": {
+                    "functionCallingConfig": { "mode": "ANY" },
+                    "includeServerSideToolInvocations": true
+                }
+            }),
+            "proj-forced",
+            "gemini-4-hydrogen-high",
+            None,
+            Some("sess-forced"),
+            None,
+        );
+        assert_eq!(
+            gem["request"]["toolConfig"],
+            json!({ "functionCallingConfig": { "mode": "VALIDATED" } })
+        );
+    }
+
+    #[test]
+    fn test_dynamic_model_enum_and_official_capture_dump_contract() {
+        // 1. Dynamic registration from fetchAvailableModels overrides fallback
+        crate::proxy::model_specs::register_dynamic_model_metadata(
+            "gemini-9-future-test",
+            Some("MODEL_PLACEHOLDER_M999"),
+            Some(196608),
+        );
+        let future = wrap_request(
+            &json!({ "contents": [{ "role": "user", "parts": [{ "text": "Hi" }] }] }),
+            "proj-dyn",
+            "gemini-9-future-test",
+            None,
+            Some("sess-dyn"),
+            None,
+        );
+        assert_eq!(future["request"]["labels"]["model_enum"], "MODEL_PLACEHOLDER_M999");
+
+        // 2. Contract check against local official capture_out/antigravity_dump.jsonl if present
+        let dump_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("capture_out")
+            .join("antigravity_dump.jsonl");
+        if let Ok(content) = std::fs::read_to_string(&dump_path) {
+            let mut official_agent_inner_keys = std::collections::BTreeSet::new();
+            let mut official_agent_gencfg_keys = std::collections::BTreeSet::new();
+            let mut checked_models = 0usize;
+
+            for line in content.lines() {
+                let Ok(rec) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let url = rec
+                    .get("request")
+                    .and_then(|r| r.get("path").or_else(|| r.get("url")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if url.contains("fetchAvailableModels") {
+                    if let Some(resp_body) = rec.get("response").and_then(|r| r.get("body")) {
+                        let parsed = if let Some(s) = resp_body.as_str() {
+                            serde_json::from_str::<Value>(s).ok()
+                        } else {
+                            Some(resp_body.clone())
+                        };
+                        if let Some(models) = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("models"))
+                            .and_then(Value::as_object)
+                        {
+                            for (mid, info) in models {
+                                if let Some(official_enum) =
+                                    info.get("model").and_then(Value::as_str)
+                                {
+                                    if mid.starts_with("gemini-4-")
+                                        || mid.starts_with("gemini-pro-orchestrator")
+                                        || mid == "gemini-flash-worker-agy"
+                                    {
+                                        assert_eq!(
+                                            crate::proxy::common::session::resolve_official_model_enum(mid),
+                                            official_enum,
+                                            "Static model_enum mismatch against official fetchAvailableModels for {mid}"
+                                        );
+                                        checked_models += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if url.contains("GenerateContent") {
+                    if let Some(req_body) = rec.get("request").and_then(|r| r.get("body")) {
+                        let parsed = if let Some(s) = req_body.as_str() {
+                            serde_json::from_str::<Value>(s).ok()
+                        } else {
+                            Some(req_body.clone())
+                        };
+                        if let Some(b) = parsed {
+                            if b.get("requestType").and_then(Value::as_str) == Some("agent") {
+                                if let Some(inner) = b.get("request").and_then(Value::as_object) {
+                                    for k in inner.keys() {
+                                        official_agent_inner_keys.insert(k.clone());
+                                    }
+                                    if let Some(gc) =
+                                        inner.get("generationConfig").and_then(Value::as_object)
+                                    {
+                                        for gk in gc.keys() {
+                                            official_agent_gencfg_keys.insert(gk.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            assert!(checked_models >= 15, "Expected >= 15 gemini-4 models verified from dump");
+            assert!(!official_agent_inner_keys.is_empty());
+            assert!(!official_agent_gencfg_keys.is_empty());
+
+            // Verify our wrapped 186 replay packet is a strict subset of official capture keys
+            let replay = wrap_request(
+                &json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": "Check contract" }] }],
+                    "generationConfig": { "responseMimeType": "application/json", "temperature": 0.2 },
+                    "toolConfig": { "functionCallingConfig": { "mode": "AUTO" }, "includeServerSideToolInvocations": true }
+                }),
+                "proj-contract",
+                "gemini-4-hydrogen-sonar",
+                None,
+                Some("sess-contract"),
+                None,
+            );
+            for k in replay["request"].as_object().unwrap().keys() {
+                assert!(
+                    official_agent_inner_keys.contains(k),
+                    "Unexpected non-official inner key in wrapped agent request: {k}"
+                );
+            }
+            for gk in replay["request"]["generationConfig"]
+                .as_object()
+                .unwrap()
+                .keys()
+            {
+                assert!(
+                    official_agent_gencfg_keys.contains(gk),
+                    "Unexpected non-official generationConfig key in wrapped agent request: {gk}"
+                );
+            }
+        }
     }
 }

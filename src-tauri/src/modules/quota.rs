@@ -44,6 +44,8 @@ struct DeprecatedModelInfo {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ModelInfo {
+    #[serde(rename = "model")]
+    model_enum: Option<String>,
     #[serde(rename = "quotaInfo")]
     quota_info: Option<QuotaInfo>,
     #[serde(rename = "displayName")]
@@ -525,6 +527,13 @@ pub async fn fetch_quota_with_cache(
                     tracing::debug!("Quota API returned {} models", quota_response.models.len());
 
                     for (name, info) in quota_response.models {
+                        // 动态注册服务端下发的官方 model_enum 与 maxOutputTokens，保证新模型标签零延迟对齐
+                        crate::proxy::model_specs::register_dynamic_model_metadata(
+                            &name,
+                            info.model_enum.as_deref(),
+                            info.max_output_tokens.filter(|&v| v > 0).map(|v| v as u64),
+                        );
+
                         if let Some(quota_info) = info.quota_info {
                             let percentage = quota_info
                                 .remaining_fraction

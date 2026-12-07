@@ -2,6 +2,7 @@ use crate::proxy::token_manager::ProxyToken;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSpec {
@@ -20,6 +21,42 @@ static SPECS: Lazy<SpecsConfig> = Lazy::new(|| {
     let json_str = include_str!("../../resources/model_specs.json");
     serde_json::from_str(json_str).expect("Failed to parse model_specs.json")
 });
+
+static DYNAMIC_MODEL_ENUMS: Lazy<RwLock<HashMap<String, String>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
+
+static DYNAMIC_MAX_OUTPUT_TOKENS: Lazy<RwLock<HashMap<String, u64>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
+
+/// 从 `/v1internal:fetchAvailableModels` 动态学习服务端下发的官方模型枚举与输出上限
+pub fn register_dynamic_model_metadata(
+    model_id: &str,
+    model_enum: Option<&str>,
+    max_output_tokens: Option<u64>,
+) {
+    let key = model_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if let Some(enum_val) = model_enum.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mut map) = DYNAMIC_MODEL_ENUMS.write() {
+            map.insert(key.clone(), enum_val.to_string());
+        }
+    }
+    if let Some(limit) = max_output_tokens.filter(|&v| v > 0) {
+        if let Ok(mut map) = DYNAMIC_MAX_OUTPUT_TOKENS.write() {
+            map.insert(key, limit);
+        }
+    }
+}
+
+/// 查询动态学习到的官方 `labels.model_enum`
+pub fn get_dynamic_model_enum(model_id: &str) -> Option<String> {
+    let std_id = resolve_alias(model_id).to_ascii_lowercase();
+    let raw_id = model_id.trim().to_ascii_lowercase();
+    let map = DYNAMIC_MODEL_ENUMS.read().ok()?;
+    map.get(&raw_id).or_else(|| map.get(&std_id)).cloned()
+}
 
 /// 获取归一化后的模型 ID (基于别名)
 pub fn resolve_alias(model_id: &str) -> String {
@@ -45,7 +82,16 @@ pub fn get_max_output_tokens(model_id: &str, token: Option<&ProxyToken>) -> u64 
         }
     }
 
-    // 2. 回退到静态 JSON
+    // 2. 尝试从全局动态 fetchAvailableModels 缓存读取
+    if let Ok(map) = DYNAMIC_MAX_OUTPUT_TOKENS.read() {
+        let raw_lower = model_id.trim().to_ascii_lowercase();
+        let std_lower = std_id.to_ascii_lowercase();
+        if let Some(&limit) = map.get(&raw_lower).or_else(|| map.get(&std_lower)) {
+            return limit;
+        }
+    }
+
+    // 3. 回退到静态 JSON
     if let Some(spec) = SPECS.models.get(&std_id) {
         if let Some(limit) = spec.max_output_tokens {
             return limit;
