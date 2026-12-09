@@ -1646,23 +1646,26 @@ impl TokenManager {
         let std_id = crate::proxy::common::model_mapping::normalize_to_billing_group(model_raw)
             .unwrap_or_else(|| model_raw.to_string());
 
-        let (p5h, pw) = if let Some(entry) = self.tokens.get(&account_id) {
+        let (p5h, pw, sub_tier) = if let Some(entry) = self.tokens.get(&account_id) {
             (
                 entry.pending_cu_5h.get(&std_id).copied().unwrap_or(0.0),
                 entry.pending_cu_weekly.get(&std_id).copied().unwrap_or(0.0),
+                entry.subscription_tier.clone(),
             )
         } else {
             return;
         };
 
-        let (burn_5h, rem_5h, burn_weekly, rem_weekly) = app_config.quota_ledger.accumulate_and_burn_dual(
-            p5h,
-            pw,
-            model_raw,
-            input_tokens,
-            output_tokens,
-            cached_tokens,
-        );
+        let (burn_5h, rem_5h, burn_weekly, rem_weekly) =
+            app_config.quota_ledger.accumulate_and_burn_dual_for_tier(
+                p5h,
+                pw,
+                model_raw,
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                sub_tier.as_deref(),
+            );
 
         // Always update in-memory pending CU remainder
         if let Some(mut entry) = self.tokens.get_mut(&account_id) {
@@ -1748,11 +1751,15 @@ impl TokenManager {
                 crate::modules::quota_ledger::THRESHOLD_CALIBRATE_COOLDOWN_SECS,
             );
 
+            let is_starter = crate::models::config::is_starter_or_free_tier(
+                entry.subscription_tier.as_deref(),
+            );
             if protection_on && (hit_5h || hit_weekly) {
                 if crossed && !in_cooldown {
-                    // 首次跌破保护阈值且未冷却：延迟本地立即打死，立即触发官方在线校准获取真实额度
+                    // Pro/Ultra 余量充足：延迟本地打死并触发异步在线校准；
+                    // Starter/Free 容量极小：先立即开启保护暂停接新单，同时异步校准（若真实余量 > 阈值会自动解锁），防止并发打穿至 0%。
                     should_calibrate = true;
-                    should_protect = false;
+                    should_protect = is_starter;
                 } else {
                     should_protect = true;
                 }

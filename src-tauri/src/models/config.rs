@@ -279,6 +279,19 @@ fn default_family_multipliers() -> Vec<FamilyMultiplier> {
     ]
 }
 
+/// 判断订阅等级是否为低容量的 Starter / Free 体验层（例如 `"Antigravity Starter Quota"` / `"FREE"`）。
+/// 主力 `"Google AI Pro"` / `"Google AI Pro · Trial"` / `"Google AI Ultra"` 返回 `false`。
+pub fn is_starter_or_free_tier(subscription_tier: Option<&str>) -> bool {
+    let Some(t) = subscription_tier else {
+        return false;
+    };
+    let lower = t.to_ascii_lowercase();
+    lower.contains("starter") || lower.contains("free")
+}
+
+/// Starter / Free 体验层的周/5h 真实配额池约为 Pro 账号的 1/40（线上实测 ~20 次 50k 请求即耗尽 100% 周配额）。
+pub const STARTER_TIER_CAPACITY_SCALE: f64 = 1.0 / 40.0;
+
 impl QuotaLedgerConfig {
     pub fn new() -> Self {
         Self {
@@ -439,6 +452,62 @@ impl QuotaLedgerConfig {
         let delta_cu = self.compute_delta_cu(model, input_tokens, output_tokens, cached_tokens);
         let (burn_5h, rem_5h) = self.accumulate_and_burn_5h(pending_cu_5h, delta_cu);
         let (burn_weekly, rem_weekly) = self.accumulate_and_burn_weekly(pending_cu_weekly, delta_cu);
+        (burn_5h, rem_5h, burn_weekly, rem_weekly)
+    }
+
+    /// 按账号订阅等级动态缩放容量的双窗口累计扣减：
+    /// - `Pro` / `Pro · Trial` / `Ultra`（或未知等级）：100% 沿用 `accumulate_and_burn_dual` 原逻辑，零行为变化；
+    /// - `Starter` / `Free`（如 `"Antigravity Starter Quota"`）：按 1/40 有效容量折算并放宽单次周扣减上限至 15%，
+    ///   防止免费号真实周额度已被打穿至 0% 而本地账本仍误判剩余 98%。
+    pub fn accumulate_and_burn_dual_for_tier(
+        &self,
+        pending_cu_5h: f64,
+        pending_cu_weekly: f64,
+        model: &str,
+        input_tokens: Option<u32>,
+        output_tokens: Option<u32>,
+        cached_tokens: Option<u32>,
+        subscription_tier: Option<&str>,
+    ) -> (i32, f64, i32, f64) {
+        if !is_starter_or_free_tier(subscription_tier) {
+            return self.accumulate_and_burn_dual(
+                pending_cu_5h,
+                pending_cu_weekly,
+                model,
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+            );
+        }
+
+        let delta_cu = self.compute_delta_cu(model, input_tokens, output_tokens, cached_tokens);
+        let base_sprint = if self.sprint_capacity_cu > 0.0 {
+            self.sprint_capacity_cu
+        } else {
+            500.0
+        };
+        let base_marathon = if self.marathon_capacity_cu > 0.0 {
+            self.marathon_capacity_cu
+        } else {
+            self.sprint_capacity_cu.max(500.0) * 3.0
+        };
+
+        let starter_sprint = (base_sprint * STARTER_TIER_CAPACITY_SCALE).max(5.0);
+        let starter_marathon = (base_marathon * STARTER_TIER_CAPACITY_SCALE).max(15.0);
+
+        let burn_window = |pending: f64, cap: f64, max_single_pct: i32| -> (i32, f64) {
+            let cu_per_pct = cap / 100.0;
+            let total_cu = pending + delta_cu;
+            if cu_per_pct <= 0.0 {
+                return (0, 0.0);
+            }
+            let burn_pct = ((total_cu / cu_per_pct).floor() as i32).min(max_single_pct);
+            let remainder = (total_cu - (burn_pct as f64 * cu_per_pct)).min(cu_per_pct * 0.99);
+            (burn_pct, remainder)
+        };
+
+        let (burn_5h, rem_5h) = burn_window(pending_cu_5h, starter_sprint, 20);
+        let (burn_weekly, rem_weekly) = burn_window(pending_cu_weekly, starter_marathon, 15);
         (burn_5h, rem_5h, burn_weekly, rem_weekly)
     }
 

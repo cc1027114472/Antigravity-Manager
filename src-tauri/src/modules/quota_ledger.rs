@@ -344,13 +344,78 @@ fn fallback_model_billing_groups(
     map
 }
 
+/// 检测 Google 对已被暗封 (`TOS_VIOLATION`) 账号在 `retrieveUserQuotaSummary` 返回的“假 100% 满血”幻象：
+/// 当账号此前周配额已处于低水位 (`<= 15%`)、原定周重置时间尚未到期（剩余 `> 1h`），
+/// 却突然返回 `5h == 100% && weekly == 100%` 且新周重置时间被异常推迟到原重置时间之后 `> 1h`（通常为 `now + 7d`）时触发。
+pub fn is_suspected_phantom_full_quota_recovery(
+    prev: &EstimatedModelQuota,
+    online: &OnlineDualWindowBucket,
+    now: i64,
+) -> bool {
+    if prev.percentage_weekly > 15 {
+        return false;
+    }
+    if online.pct_weekly < 100 || online.pct_5h < 100 {
+        return false;
+    }
+    let Some(prev_reset_weekly) = prev.reset_time_weekly else {
+        return false;
+    };
+    // 只有原定周重置时间尚未到期（距离原重置还有 > 1 小时）才可能属于未到期异常跳满
+    if prev_reset_weekly <= now + 3600 {
+        return false;
+    }
+    match online.reset_weekly {
+        // 新返回的周重置时间比原定周重置时间向后推迟超过 1 小时（典型特征：每次刷新都变成 now + 7d）
+        Some(new_reset_weekly) => new_reset_weekly > prev_reset_weekly + 3600,
+        None => false,
+    }
+}
+
 /// 执行双窗口在线校准，精确记录本地估算与远程实际的偏差 (delta)，用于防风控保守校验与自学习
 pub fn calibrate_account_dual_window(account: &mut Account, quota: &QuotaData) {
     let now = chrono::Utc::now().timestamp();
     let dual_map = extract_dual_window_online_map(quota);
     for (billing_id, online) in dual_map {
-        let prev = account.estimated_quotas.get(&billing_id);
-        if let Some(p) = prev {
+        let prev = account.estimated_quotas.get(&billing_id).cloned();
+        if let Some(ref p) = prev {
+            if is_suspected_phantom_full_quota_recovery(p, &online, now) {
+                crate::modules::logger::log_warn(&format!(
+                    "[QuotaLedger] Suspected phantom 100% quota on {} ({}): weekly jumped {}% -> 100% while prev reset ({:?}) is still in future and shifted to {:?}. Preserving low quota & protection lock.",
+                    account.email,
+                    billing_id,
+                    p.percentage_weekly,
+                    p.reset_time_weekly,
+                    online.reset_weekly
+                ));
+                account.protected_models.insert(billing_id.clone());
+                // 同步压制 account.quota 内的展示百分比，避免面板显示假 100% 误导人工开启
+                if let Some(ref mut q_mut) = account.quota {
+                    let preserved_pct = p.percentage_weekly.clamp(0, 100);
+                    let preserved_frac = (preserved_pct as f64) / 100.0;
+                    for m in q_mut.models.iter_mut() {
+                        if normalize_to_billing_group(&m.name).as_deref()
+                            == Some(billing_id.as_str())
+                        {
+                            m.percentage = preserved_pct;
+                        }
+                    }
+                    if let Some(ref mut groups) = q_mut.quota_groups {
+                        for g in groups.iter_mut() {
+                            for b in g.buckets.iter_mut() {
+                                if resolve_quota_group_bucket_billing(&g.display_name, &b.bucket_id)
+                                    .as_deref()
+                                    == Some(billing_id.as_str())
+                                {
+                                    b.remaining_fraction = preserved_frac;
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
             let d5 = p.percentage_5h - online.pct_5h;
             let dw = p.percentage_weekly - online.pct_weekly;
             crate::modules::logger::log_info(&format!(
@@ -365,7 +430,7 @@ pub fn calibrate_account_dual_window(account: &mut Account, quota: &QuotaData) {
             online.reset_5h,
             online.reset_weekly,
             now,
-            prev,
+            prev.as_ref(),
         );
         account.estimated_quotas.insert(billing_id, next_entry);
     }
@@ -1155,5 +1220,197 @@ mod tests {
         let gemini_dual = dual.get("gemini").expect("gemini dual bucket");
         assert_eq!(gemini_dual.pct_5h, 95);
         assert_eq!(gemini_dual.pct_weekly, 95);
+    }
+
+    #[test]
+    fn starter_tier_burn_scales_without_affecting_pro_or_ultra() {
+        let cfg = QuotaLedgerConfig::default();
+
+        // 1. Pro / Pro · Trial / Ultra / None must behave 100% identically to legacy accumulate_and_burn_dual
+        let base = cfg.accumulate_and_burn_dual(
+            0.0,
+            0.0,
+            "gemini-4-hydrogen-sonar",
+            Some(50_000),
+            Some(4_000),
+            None,
+        );
+        for tier in [
+            Some("Google AI Pro"),
+            Some("Google AI Pro · Trial"),
+            Some("Google AI Ultra"),
+            None,
+        ] {
+            let got = cfg.accumulate_and_burn_dual_for_tier(
+                0.0,
+                0.0,
+                "gemini-4-hydrogen-sonar",
+                Some(50_000),
+                Some(4_000),
+                None,
+                tier,
+            );
+            assert_eq!(got, base, "Pro/Ultra tier {tier:?} must have zero behavior change");
+        }
+
+        // 2. Starter tier ("Antigravity Starter Quota") must cross 12% weekly protection within ~15 heavy requests
+        let mut pct_weekly = 100i32;
+        let mut rem_5h = 0.0f64;
+        let mut rem_w = 0.0f64;
+        let mut requests_until_protected = 0usize;
+        for i in 1..=20 {
+            let (_b5, r5, bw, rw) = cfg.accumulate_and_burn_dual_for_tier(
+                rem_5h,
+                rem_w,
+                "gemini-4-hydrogen-sonar",
+                Some(50_000),
+                Some(4_000),
+                None,
+                Some("Antigravity Starter Quota"),
+            );
+            rem_5h = r5;
+            rem_w = rw;
+            pct_weekly = (pct_weekly - bw).max(0);
+            if pct_weekly <= 12 && requests_until_protected == 0 {
+                requests_until_protected = i;
+            }
+        }
+        assert!(
+            (6..=18).contains(&requests_until_protected),
+            "Starter tier should cross 12% protection before exhaustion, got step {requests_until_protected} (pct_weekly={pct_weekly})"
+        );
+    }
+
+    #[test]
+    fn phantom_tos_ban_full_quota_is_blocked_while_due_weekly_reset_recovers() {
+        use crate::models::quota::{QuotaBucket, QuotaGroup};
+        use crate::models::{QuotaData, TokenData};
+
+        let now = chrono::Utc::now().timestamp();
+        let future_6d_rfc = chrono::DateTime::from_timestamp(now + 6 * 86400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let future_7d_rfc = chrono::DateTime::from_timestamp(now + 7 * 86400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let future_5h_rfc = chrono::DateTime::from_timestamp(now + 5 * 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let mut account = Account::new(
+            "starter-1".into(),
+            "starter@test.com".into(),
+            TokenData::new(
+                "x".into(),
+                "y".into(),
+                3600,
+                Some("starter@test.com".into()),
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+
+        let protection = QuotaProtectionConfig {
+            enabled: true,
+            threshold_percentage: 12,
+            monitored_models: vec!["gemini".to_string()],
+        };
+
+        // Step 1: Account hits 0% weekly quota with 6 days remaining until weekly reset
+        let mut exhausted_quota = QuotaData::default();
+        exhausted_quota.subscription_tier = Some("Antigravity Starter Quota".into());
+        exhausted_quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".into(),
+            description: None,
+            buckets: vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".into(),
+                    window: "weekly".into(),
+                    remaining_fraction: 0.0,
+                    reset_time: future_6d_rfc,
+                    display_name: None,
+                    description: None,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-5h".into(),
+                    window: "5h".into(),
+                    remaining_fraction: 1.0,
+                    reset_time: future_5h_rfc.clone(),
+                    display_name: None,
+                    description: None,
+                },
+            ],
+        }]);
+        account.update_quota(exhausted_quota.clone());
+        account.calibrate_estimated_from_quota(&exhausted_quota);
+        let pcts = effective_percentage_map(&account, &QuotaLedgerConfig::default());
+        apply_protection_from_percentages(&mut account, &pcts, &protection);
+        assert!(account.protected_models.contains("gemini"));
+        assert_eq!(account.estimated_quotas["gemini"].percentage_weekly, 0);
+
+        // Step 2: Overnight TOS ban causes retrieveUserQuotaSummary to return fake 100% + (now + 7d)
+        let mut phantom_quota = QuotaData::default();
+        phantom_quota.subscription_tier = Some("Antigravity Starter Quota".into());
+        phantom_quota.models = vec![crate::models::quota::ModelQuota {
+            name: "gemini-4-hydrogen-sonar".into(),
+            percentage: 100,
+            reset_time: future_5h_rfc.clone(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            supported_mime_types: None,
+        }];
+        phantom_quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".into(),
+            description: None,
+            buckets: vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".into(),
+                    window: "weekly".into(),
+                    remaining_fraction: 1.0,
+                    reset_time: future_7d_rfc.clone(),
+                    display_name: None,
+                    description: None,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-5h".into(),
+                    window: "5h".into(),
+                    remaining_fraction: 1.0,
+                    reset_time: future_5h_rfc.clone(),
+                    display_name: None,
+                    description: None,
+                },
+            ],
+        }]);
+        account.update_quota(phantom_quota.clone());
+        account.calibrate_estimated_from_quota(&phantom_quota);
+        let pcts_after_phantom = effective_percentage_map(&account, &QuotaLedgerConfig::default());
+        apply_protection_from_percentages(&mut account, &pcts_after_phantom, &protection);
+
+        // Must BLOCK phantom 100% recovery, keep protection lock, and clamp UI display quota back to 0%
+        assert!(account.protected_models.contains("gemini"));
+        assert_eq!(account.estimated_quotas["gemini"].percentage_weekly, 0);
+        assert_eq!(account.quota.as_ref().unwrap().models[0].percentage, 0);
+
+        // Step 3: When the real weekly reset time HAS arrived (reset_time_weekly <= now), 100% recovery MUST succeed
+        account
+            .estimated_quotas
+            .get_mut("gemini")
+            .unwrap()
+            .reset_time_weekly = Some(now - 60);
+        account.update_quota(phantom_quota.clone());
+        account.calibrate_estimated_from_quota(&phantom_quota);
+        let pcts_after_real_reset =
+            effective_percentage_map(&account, &QuotaLedgerConfig::default());
+        apply_protection_from_percentages(&mut account, &pcts_after_real_reset, &protection);
+
+        assert!(!account.protected_models.contains("gemini"));
+        assert_eq!(account.estimated_quotas["gemini"].percentage_weekly, 100);
     }
 }
