@@ -266,7 +266,7 @@ mod tests {
         let ua_none = get_account_user_agent(None);
         assert_eq!(
             ua_none,
-            "antigravity/hub/2.29.0 (aidev_client; os_type=windows; arch=amd64; cl=1013060670)"
+            "antigravity/hub/2.35.2 (aidev_client; os_type=windows; arch=amd64; cl=1029311855)"
         );
 
         let acc_a1 = get_account_user_agent(Some("acc_123456"));

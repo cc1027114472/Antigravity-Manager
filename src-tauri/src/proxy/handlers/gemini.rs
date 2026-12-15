@@ -608,6 +608,15 @@ pub async fn handle_generate(
                                         sig.to_string(),
                                         1,
                                     );
+                                    if let Some(fc_id) = part
+                                        .get("functionCall")
+                                        .and_then(|fc| fc.get("id"))
+                                        .and_then(|v| v.as_str())
+                                        .filter(|id| !id.is_empty())
+                                    {
+                                        crate::proxy::SignatureCache::global()
+                                            .cache_tool_signature(fc_id, sig.to_string());
+                                    }
                                     debug!("[Gemini-Response] Cached signature (len: {}) for session: {}", sig.len(), session_id);
                                 }
                             }
@@ -1069,6 +1078,15 @@ impl GeminiSseParser {
                                                     sig.to_string(),
                                                     1,
                                                 );
+                                            if let Some(fc_id) = part
+                                                .get("functionCall")
+                                                .and_then(|fc| fc.get("id"))
+                                                .and_then(Value::as_str)
+                                                .filter(|id| !id.is_empty())
+                                            {
+                                                crate::proxy::SignatureCache::global()
+                                                    .cache_tool_signature(fc_id, sig.to_string());
+                                            }
                                             debug!(
                                                 "[Gemini-SSE] Cached signature (len: {}) for session: {}",
                                                 sig.len(),

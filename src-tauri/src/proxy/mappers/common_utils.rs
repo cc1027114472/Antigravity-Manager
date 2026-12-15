@@ -573,17 +573,31 @@ fn append_json_instruction_to_last_user_turn(inner: &mut Value, schema: Option<&
     parts.push(json!({ "text": instruction }));
 }
 
-/// Enforce official Antigravity IDE `agent` wire-format whitelist on `generationConfig`
-/// and `toolConfig` at the unified `build_v1internal_envelope` exit gate.
+/// Models whose official Antigravity IDE `agent` captures (`146/146` in `antigravity_dump.jsonl`)
+/// ALWAYS send the exact official model spec `maxOutputTokens` (`262144` or `65536`),
+/// never arbitrary client-hardcoded values such as `32768` or `64`.
+fn requires_strict_official_agent_max_output_tokens(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    !m.contains("-image")
+        && (m.contains("gemini-4-")
+            || m.contains("gemini-pro-orchestrator")
+            || m.contains("gemini-flash-worker-agy"))
+}
+
+/// Enforce official Antigravity IDE `agent` wire-format whitelist & capture invariants
+/// at the unified `build_v1internal_envelope` exit gate.
 ///
 /// Official captures (`capture.mitm` + `antigravity_dump.jsonl`):
-/// - `agent` `generationConfig` contains ONLY `thinkingConfig` and `maxOutputTokens`
-///   (`0` occurrences of `responseMimeType`, `responseSchema`, `responseJsonSchema`,
-///   `responseModalities`, `temperature`, `topP`, `topK`, `candidateCount`, `stopSequences`, etc.).
+/// - `agent` `generationConfig` contains ONLY `maxOutputTokens` -> `thinkingConfig`
+///   (`0` occurrences of `responseMimeType`, `responseSchema`, `responseJsonSchema`, etc.);
+///   for `gemini-4-*` / `orchestrator` / `worker-agy`, `maxOutputTokens` is always the official spec cap (`262144` / `65536`).
 /// - `agent` `toolConfig` is omitted by default (`0` occurrences of `mode: "AUTO"` or
-///   `includeServerSideToolInvocations`); only `{"functionCallingConfig": {"mode": "VALIDATED"}}`
-///   ever appeared when forced tool calling is requested.
-pub fn sanitize_agent_v1internal_request(inner: &mut Value, request_type: &str) {
+///   `includeServerSideToolInvocations`); only `{"functionCallingConfig": {"mode": "VALIDATED"}}` is allowed.
+/// - For Gemini (`!claude`) `agent` requests, pure `functionResponse` turns use `role: "model"`
+///   (`16,991 / 16,991` in `antigravity_dump.jsonl`), whereas Claude models keep `role: "user"`.
+/// - Real (non-sentinel) `thoughtSignature` values are strictly unique across turns (`0 / 146` duplicates);
+///   any replayed duplicate signature across turns is downgraded to `SKIP_THOUGHT_SIGNATURE_VALIDATOR` (or removed on Claude).
+pub fn sanitize_agent_v1internal_request(inner: &mut Value, request_type: &str, model: &str) {
     if request_type != "agent" {
         return;
     }
@@ -594,6 +608,8 @@ pub fn sanitize_agent_v1internal_request(inner: &mut Value, request_type: &str) 
     if has_image_config {
         return;
     }
+
+    let is_claude = model.to_ascii_lowercase().contains("claude");
 
     // 1. Detect JSON output mode before stripping non-official generationConfig keys
     let mut wants_json = false;
@@ -615,7 +631,11 @@ pub fn sanitize_agent_v1internal_request(inner: &mut Value, request_type: &str) 
             wants_json = true;
             json_schema = Some(schema);
         }
-        let max_out = gen_obj.remove("maxOutputTokens");
+        let mut max_out = gen_obj.remove("maxOutputTokens");
+        if requires_strict_official_agent_max_output_tokens(model) {
+            let official_cap = crate::proxy::model_specs::get_max_output_tokens(model, None);
+            max_out = Some(json!(official_cap));
+        }
         let mut thinking_cfg = gen_obj.remove("thinkingConfig");
         if let Some(tc_obj) = thinking_cfg.as_mut().and_then(Value::as_object_mut) {
             let old_tc = std::mem::take(tc_obj);
@@ -633,7 +653,7 @@ pub fn sanitize_agent_v1internal_request(inner: &mut Value, request_type: &str) 
             *tc_obj = ordered_tc;
         }
         gen_obj.clear();
-        // Official 115/115 agent captures serialize generationConfig as: maxOutputTokens -> thinkingConfig
+        // Official 146/146 agent captures serialize generationConfig as: maxOutputTokens -> thinkingConfig
         if let Some(m) = max_out {
             gen_obj.insert("maxOutputTokens".to_string(), m);
         }
@@ -645,7 +665,69 @@ pub fn sanitize_agent_v1internal_request(inner: &mut Value, request_type: &str) 
         append_json_instruction_to_last_user_turn(inner, json_schema.as_ref());
     }
 
-    // 2. Sanitize `toolConfig`: omit AUTO/NONE/includeServerSideToolInvocations;
+    // 2. Align contents:
+    //    - Gemini (`!is_claude`) pure `functionResponse` turns use `role: "model"` (16,991/16,991 official captures);
+    //    - Real cryptographic `thoughtSignature`s must never be replayed across multiple turns.
+    if let Some(contents) = inner.get_mut("contents").and_then(Value::as_array_mut) {
+        let mut seen_real_sigs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for turn in contents.iter_mut() {
+            let Some(turn_obj) = turn.as_object_mut() else {
+                continue;
+            };
+            let is_pure_fr = turn_obj
+                .get("parts")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    !parts.is_empty()
+                        && parts.iter().all(|p| p.get("functionResponse").is_some())
+                })
+                .unwrap_or(false);
+            if !is_claude && is_pure_fr {
+                turn_obj.insert("role".to_string(), json!("model"));
+            }
+
+            if let Some(parts) = turn_obj.get_mut("parts").and_then(Value::as_array_mut) {
+                let mut turn_new_sigs: Vec<String> = Vec::new();
+                for part in parts.iter_mut() {
+                    let Some(p_obj) = part.as_object_mut() else {
+                        continue;
+                    };
+                    let sig_opt = p_obj
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if let Some(sig) = sig_opt {
+                        let is_sentinel = sig == SKIP_THOUGHT_SIGNATURE_VALIDATOR
+                            || sig == RAW_SKIP_THOUGHT_SIGNATURE_VALIDATOR;
+                        if !is_sentinel {
+                            if seen_real_sigs.contains(&sig) {
+                                // Duplicate real signature replayed from an earlier turn -> sanitize immediately
+                                if !is_claude && p_obj.contains_key("functionCall") {
+                                    p_obj.insert(
+                                        "thoughtSignature".to_string(),
+                                        json!(SKIP_THOUGHT_SIGNATURE_VALIDATOR),
+                                    );
+                                } else {
+                                    p_obj.remove("thoughtSignature");
+                                    p_obj.remove("thought");
+                                }
+                            } else {
+                                turn_new_sigs.push(sig);
+                            }
+                        } else if !p_obj.contains_key("functionCall") {
+                            // Sentinels are only valid on functionCall parts, never on plain text/thought
+                            p_obj.remove("thoughtSignature");
+                        }
+                    }
+                }
+                for s in turn_new_sigs {
+                    seen_real_sigs.insert(s);
+                }
+            }
+        }
+    }
+
+    // 3. Sanitize `toolConfig`: omit AUTO/NONE/includeServerSideToolInvocations;
     //    only preserve official `{"functionCallingConfig": {"mode": "VALIDATED"}}` for forced modes.
     if let Some(obj) = inner.as_object_mut() {
         if let Some(tc) = obj.get("toolConfig") {
@@ -684,7 +766,7 @@ pub fn build_v1internal_envelope(
     user_agent: &str,
     request_type: &str,
 ) -> Value {
-    sanitize_agent_v1internal_request(&mut request, request_type);
+    sanitize_agent_v1internal_request(&mut request, request_type, model);
     inject_fallback_agent_tools_if_missing(&mut request, request_type, model);
     reorder_inner_request_official(&mut request);
     let mut outer = json!({

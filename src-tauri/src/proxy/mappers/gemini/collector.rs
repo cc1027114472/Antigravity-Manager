@@ -126,6 +126,15 @@ where
                                         sig.to_string(),
                                         1,
                                     );
+                                    if let Some(fc_id) = part
+                                        .get("functionCall")
+                                        .and_then(|fc| fc.get("id"))
+                                        .and_then(|v| v.as_str())
+                                        .filter(|id| !id.is_empty())
+                                    {
+                                        SignatureCache::global()
+                                            .cache_tool_signature(fc_id, sig.to_string());
+                                    }
                                     debug!("[Gemini-AutoConverter] Cached signature (len: {}) for session: {}", sig.len(), session_id);
                                 }
 

@@ -231,6 +231,9 @@ pub fn wrap_request_v2(
             "[Gemini-Wrap]",
         );
 
+        let mut used_legacy_session_sig = false;
+        let mut used_tool_sigs = std::collections::HashSet::new();
+
         for content in contents.iter_mut() {
             if let Some(parts) = content.get_mut("parts").and_then(|p| p.as_array_mut()) {
                 // 官方并行 functionCall 抓包特征：同一 model 轮次中仅首个 functionCall 携带 thoughtSignature
@@ -280,31 +283,50 @@ pub fn wrap_request_v2(
                                     }
                                 }
                             } else if !turn_has_fc_sig {
-                                if let Some(s_id) = session_id {
-                                    if let Some(sig) = crate::proxy::SignatureCache::global()
-                                        .get_session_signature(s_id)
-                                    {
-                                        obj.insert("thoughtSignature".to_string(), json!(sig));
+                                // 优先按 functionCall.id 1:1 精确找回该轮次原产的唯一 thoughtSignature（如客户端剥离了签名但保留了 call id）
+                                let exact_tool_sig = obj
+                                    .get("functionCall")
+                                    .and_then(|fc| fc.get("id"))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|id| !id.is_empty())
+                                    .and_then(|fc_id| {
+                                        crate::proxy::SignatureCache::global()
+                                            .get_tool_signature(fc_id)
+                                    })
+                                    .filter(|sig| used_tool_sigs.insert(sig.clone()));
+
+                                if let Some(exact_sig) = exact_tool_sig {
+                                    obj.insert("thoughtSignature".to_string(), json!(exact_sig));
+                                    turn_has_fc_sig = true;
+                                } else {
+                                    // 严禁把单条 get_session_signature 跨轮克隆到多个历史 functionCall 上（官方抓包 0/146 重复真签名）：
+                                    // Flash 与新代际 Gemini 模型统一注入官方 Base64 跳过校验哨兵。
+                                    let lower_model = final_model_name.to_lowercase();
+                                    let is_modern_gemini =
+                                        crate::proxy::mappers::common_utils::is_modern_thinking_level_model(&lower_model)
+                                            && !lower_model.contains("claude");
+                                    let is_flash_or_modern_gemini =
+                                        lower_model.contains("gemini-3-flash")
+                                            || lower_model.contains("gemini-3.1-flash")
+                                            || is_modern_gemini;
+                                    if is_flash_or_modern_gemini {
+                                        obj.insert(
+                                            "thoughtSignature".to_string(),
+                                            json!(crate::proxy::mappers::common_utils::SKIP_THOUGHT_SIGNATURE_VALIDATOR),
+                                        );
                                         turn_has_fc_sig = true;
-                                        tracing::debug!("[Gemini-Wrap] Injected signature (len: {}) for session: {}", sig.len(), s_id);
-                                    } else {
-                                        // [FIX #2167] Session 缓存为空时对 Flash 与新代际 Gemini 模型注入 Base64 哨兵值
-                                        // Modern Claude 不注入伪哨兵值
-                                        let lower_model = final_model_name.to_lowercase();
-                                        let is_modern_gemini =
-                                            crate::proxy::mappers::common_utils::is_modern_thinking_level_model(&lower_model)
-                                                && !lower_model.contains("claude");
-                                        let is_flash_or_modern_gemini =
-                                            lower_model.contains("gemini-3-flash")
-                                                || lower_model.contains("gemini-3.1-flash")
-                                                || is_modern_gemini;
-                                        if is_flash_or_modern_gemini {
-                                            obj.insert(
-                                                "thoughtSignature".to_string(),
-                                                json!(crate::proxy::mappers::common_utils::SKIP_THOUGHT_SIGNATURE_VALIDATOR),
-                                            );
-                                            turn_has_fc_sig = true;
-                                            tracing::debug!("[Gemini-Wrap] [FIX #2167] Injected Base64 sentinel signature for flash/modern Gemini model (no session cache)");
+                                        tracing::debug!("[Gemini-Wrap] Injected official Base64 sentinel signature for unsigned functionCall");
+                                    } else if !lower_model.contains("claude")
+                                        && !used_legacy_session_sig
+                                    {
+                                        if let Some(s_id) = session_id {
+                                            if let Some(sig) = crate::proxy::SignatureCache::global()
+                                                .get_session_signature(s_id)
+                                            {
+                                                obj.insert("thoughtSignature".to_string(), json!(sig));
+                                                turn_has_fc_sig = true;
+                                                used_legacy_session_sig = true;
+                                            }
                                         }
                                     }
                                 }
@@ -2704,6 +2726,292 @@ mod tests {
                     "Unexpected non-official generationConfig key in wrapped agent request: {gk}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_replay_trulalipskar_multiturn_no_cloned_signatures_and_fr_role_parity() {
+        let sig_cache = crate::proxy::SignatureCache::global();
+        let real_session_sig = format!("E{}", "a".repeat(95));
+        let real_tool_sig_154 = format!("E{}", "b".repeat(95));
+        let real_dup_client_sig = format!("E{}", "c".repeat(95));
+
+        sig_cache.cache_session_signature("sid-trulalipskar-test", real_session_sig.clone(), 12);
+        sig_cache.cache_tool_signature("call_owned_154", real_tool_sig_154.clone());
+
+        let synthetic_req = json!({
+            "model": "gemini-4-hydrogen-medium",
+            "generationConfig": {
+                "maxOutputTokens": 32768
+            },
+            "toolConfig": {
+                "functionCallingConfig": { "mode": "AUTO" },
+                "includeServerSideToolInvocations": true
+            },
+            "tools": [{
+                "functionDeclarations": [{
+                    "name": "run_code",
+                    "description": "Execute JavaScript",
+                    "parametersJsonSchema": {
+                        "type": "object",
+                        "properties": {
+                            "code": { "type": "string" }
+                        },
+                        "required": ["code"]
+                    }
+                }]
+            }],
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Start task" }] },
+                // Unsigned historical functionCall #1 (no cached tool_id) -> must get Base64 sentinel, NOT session sig
+                { "role": "model", "parts": [{ "functionCall": { "id": "call_hist_1", "name": "run_code", "args": { "code": "1" } } }] },
+                { "role": "user", "parts": [{ "functionResponse": { "id": "call_hist_1", "name": "run_code", "response": { "output": "ok1" } } }] },
+                // Unsigned historical functionCall #2 -> must ALSO get Base64 sentinel (zero session-sig cloning)
+                { "role": "model", "parts": [{ "functionCall": { "id": "call_hist_2", "name": "run_code", "args": { "code": "2" } } }] },
+                { "role": "user", "parts": [{ "functionResponse": { "id": "call_hist_2", "name": "run_code", "response": { "output": "ok2" } } }] },
+                // Raw ASCII sentinel on both functionCall and plain text -> functionCall upgrades to Base64 sentinel, text strips sentinel
+                { "role": "model", "parts": [
+                    { "text": "narrating", "thoughtSignature": "skip_thought_signature_validator" },
+                    { "functionCall": { "id": "call_raw_sentinel", "name": "run_code", "args": { "code": "3" } }, "thoughtSignature": "skip_thought_signature_validator" }
+                ]},
+                { "role": "user", "parts": [{ "functionResponse": { "id": "call_raw_sentinel", "name": "run_code", "response": { "output": "ok3" } } }] },
+                // Unsigned functionCall whose call_id IS in SignatureCache -> recovers exact 1:1 real signature
+                { "role": "model", "parts": [{ "functionCall": { "id": "call_owned_154", "name": "run_code", "args": { "code": "4" } } }] },
+                { "role": "user", "parts": [{ "functionResponse": { "id": "call_owned_154", "name": "run_code", "response": { "output": "ok4" } } }] },
+                // Duplicate real signature sent across two turns -> turn A keeps it, turn B must downgrade to Base64 sentinel
+                { "role": "model", "parts": [{ "functionCall": { "id": "call_dup_a", "name": "run_code", "args": { "code": "5" } }, "thoughtSignature": real_dup_client_sig }] },
+                { "role": "user", "parts": [{ "functionResponse": { "id": "call_dup_a", "name": "run_code", "response": { "output": "ok5" } } }] },
+                { "role": "model", "parts": [{ "functionCall": { "id": "call_dup_b", "name": "run_code", "args": { "code": "6" } }, "thoughtSignature": real_dup_client_sig }] },
+                { "role": "user", "parts": [{ "functionResponse": { "id": "call_dup_b", "name": "run_code", "response": { "output": "ok6" } } }] }
+            ]
+        });
+
+        let wrapped = wrap_request(
+            &synthetic_req,
+            "proj-trula",
+            "gemini-4-hydrogen-medium",
+            None,
+            Some("sid-trulalipskar-test"),
+            None,
+        );
+
+        // 1. Official spec maxOutputTokens enforced on gemini-4-* (32768 -> 262144), toolConfig stripped
+        assert_eq!(
+            wrapped["request"]["generationConfig"],
+            json!({
+                "maxOutputTokens": 262144,
+                "thinkingConfig": {
+                    "includeThoughts": true,
+                    "thinkingLevel": "MEDIUM"
+                }
+            })
+        );
+        assert!(wrapped["request"].get("toolConfig").is_none());
+        assert!(
+            wrapped["request"]["tools"][0]["functionDeclarations"][0]
+                .get("parametersJsonSchema")
+                .is_none()
+        );
+        assert_eq!(
+            wrapped["request"]["tools"][0]["functionDeclarations"][0]["parameters"]["type"],
+            "OBJECT"
+        );
+
+        let contents = wrapped["request"]["contents"].as_array().unwrap();
+        let sentinel = crate::proxy::mappers::common_utils::SKIP_THOUGHT_SIGNATURE_VALIDATOR;
+
+        // 2. Unsigned historical calls get Base64 sentinel, NEVER cloned session signature
+        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], sentinel);
+        assert_eq!(contents[3]["parts"][0]["thoughtSignature"], sentinel);
+        // Raw sentinel on text stripped; raw sentinel on functionCall converted to Base64 sentinel
+        assert!(contents[5]["parts"][0].get("thoughtSignature").is_none());
+        assert_eq!(contents[5]["parts"][1]["thoughtSignature"], sentinel);
+        // Exact 1:1 tool_id cache recovery works
+        assert_eq!(
+            contents[7]["parts"][0]["thoughtSignature"],
+            real_tool_sig_154
+        );
+        // Duplicate real signature across turns: first kept, second downgraded to sentinel
+        assert_eq!(
+            contents[9]["parts"][0]["thoughtSignature"],
+            real_dup_client_sig
+        );
+        assert_eq!(contents[11]["parts"][0]["thoughtSignature"], sentinel);
+
+        // 3. All pure functionResponse turns on Gemini model use official `role: "model"` (16,991/16,991 captures)
+        for idx in [2usize, 4, 6, 8, 10, 12] {
+            assert_eq!(
+                contents[idx]["role"], "model",
+                "Gemini pure functionResponse turn {idx} must have role == 'model'"
+            );
+        }
+
+        // 4. Verify zero duplicate real signatures across entire request
+        let mut real_sigs_seen = std::collections::HashSet::new();
+        for turn in contents {
+            for p in turn["parts"].as_array().unwrap() {
+                if let Some(sig) = p.get("thoughtSignature").and_then(Value::as_str) {
+                    assert_ne!(sig, "skip_thought_signature_validator");
+                    assert_ne!(
+                        sig, real_session_sig,
+                        "Session signature must never be cloned onto historical unsigned turns"
+                    );
+                    if sig != sentinel {
+                        assert!(
+                            real_sigs_seen.insert(sig.to_string()),
+                            "Duplicate real thoughtSignature detected across turns: {sig}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Claude model invariance: pure functionResponse turns MUST remain `role: "user"`
+        let claude_wrapped = wrap_request(
+            &synthetic_req,
+            "proj-claude",
+            "claude-sonnet-5-5-high",
+            None,
+            Some("sid-claude-fr-role"),
+            None,
+        );
+        let claude_contents = claude_wrapped["request"]["contents"].as_array().unwrap();
+        for idx in [2usize, 4, 6, 8, 10, 12] {
+            assert_eq!(
+                claude_contents[idx]["role"], "user",
+                "Claude pure functionResponse turn {idx} must preserve role == 'user'"
+            );
+        }
+        // Duplicate real signature on Claude turn 11 must be stripped (no Gemini Base64 sentinel on Claude)
+        assert!(claude_contents[11]["parts"][0]
+            .get("thoughtSignature")
+            .is_none());
+
+        // 6. If the real 428KB 209-turn trulalipskar 403 packet is present locally, replay it through
+        //    the exact Gemini handler pipeline (wrap_request -> sanitize_foreign_account_signatures -> PromptSanitizer)
+        //    even when SignatureCache holds a cached real session signature for that exact session!
+        let real_packet_path = std::path::Path::new(
+            r"C:\Users\Administrator\.gemini\antigravity\brain\3d0769cc-e890-4f6e-a4c6-ffa951ac096b\scratch\trulalipskar_403_req.json",
+        );
+        if real_packet_path.exists() {
+            let row_raw = std::fs::read_to_string(real_packet_path).unwrap();
+            let row_json: Value = serde_json::from_str(&row_raw).unwrap();
+            let req_body_str = row_json["request_body"].as_str().unwrap();
+            let client_body: Value = serde_json::from_str(req_body_str).unwrap();
+
+            // Simulate the exact bug trigger: session already has trulalipskar's own real signature cached!
+            let trula_owned_sig = format!("E{}", "d".repeat(95));
+            sig_cache.cache_thinking_family(
+                trula_owned_sig.clone(),
+                "gemini-4-hydrogen-medium".to_string(),
+            );
+            sig_cache.cache_signature_owner(&trula_owned_sig, "acct-trulalipskar");
+            sig_cache.cache_session_signature(
+                "sid-9ae8ee6254a01a96",
+                trula_owned_sig.clone(),
+                200,
+            );
+            // Suppose 1 recent tool call had its own unique signature cached 1:1 by call_id
+            let first_fc_id = client_body["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|c| {
+                    c["parts"]
+                        .as_array()?
+                        .iter()
+                        .find_map(|p| p.get("functionCall")?.get("id")?.as_str())
+                })
+                .unwrap()
+                .to_string();
+            let exact_fc_sig = format!("E{}", "e".repeat(95));
+            sig_cache.cache_thinking_family(
+                exact_fc_sig.clone(),
+                "gemini-4-hydrogen-medium".to_string(),
+            );
+            sig_cache.cache_signature_owner(&exact_fc_sig, "acct-trulalipskar");
+            sig_cache.cache_tool_signature(&first_fc_id, exact_fc_sig.clone());
+
+            let mut replayed = wrap_request(
+                &client_body,
+                "proj-186",
+                "gemini-4-hydrogen-medium",
+                None,
+                Some("sid-9ae8ee6254a01a96"),
+                None,
+            );
+            crate::proxy::mappers::common_utils::sanitize_foreign_account_signatures(
+                &mut replayed,
+                "sid-9ae8ee6254a01a96",
+                "acct-trulalipskar",
+                "gemini-4-hydrogen-medium",
+            );
+            crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(
+                &mut replayed,
+            );
+
+            assert_eq!(
+                replayed["request"]["generationConfig"],
+                json!({
+                    "maxOutputTokens": 262144,
+                    "thinkingConfig": {
+                        "includeThoughts": true,
+                        "thinkingLevel": "MEDIUM"
+                    }
+                })
+            );
+            assert!(replayed["request"].get("toolConfig").is_none());
+
+            let rep_contents = replayed["request"]["contents"].as_array().unwrap();
+            assert_eq!(rep_contents.len(), 209);
+
+            let mut fc_total = 0usize;
+            let mut fr_total = 0usize;
+            let mut unique_real_sigs = std::collections::HashSet::new();
+            for (ti, turn) in rep_contents.iter().enumerate() {
+                let parts = turn["parts"].as_array().unwrap();
+                let is_pure_fr =
+                    !parts.is_empty() && parts.iter().all(|p| p.get("functionResponse").is_some());
+                if is_pure_fr {
+                    fr_total += 1;
+                    assert_eq!(
+                        turn["role"], "model",
+                        "Real 209-turn replay: functionResponse turn {ti} must be role='model'"
+                    );
+                }
+                for p in parts {
+                    if p.get("functionCall").is_some() {
+                        fc_total += 1;
+                        let sig = p["thoughtSignature"]
+                            .as_str()
+                            .expect("Every Gemini functionCall in 209-turn replay must have thoughtSignature");
+                        assert_ne!(sig, "skip_thought_signature_validator");
+                        assert_ne!(
+                            sig, trula_owned_sig,
+                            "Session signature must NOT be cloned onto any unsigned functionCall in 209-turn replay"
+                        );
+                        if sig != sentinel {
+                            assert!(
+                                unique_real_sigs.insert(sig.to_string()),
+                                "Duplicate real signature in 209-turn replay at turn {ti}"
+                            );
+                        }
+                    } else {
+                        assert!(
+                            p.get("thoughtSignature").is_none(),
+                            "Non-functionCall part at turn {ti} must not retain sentinel signature"
+                        );
+                    }
+                }
+            }
+            assert_eq!(fc_total, 87);
+            assert_eq!(fr_total, 87);
+            assert_eq!(
+                unique_real_sigs.len(),
+                1,
+                "Exactly the 1 call_id-matched signature should be restored; all other 86 unsigned/sentinel calls use Base64 sentinel"
+            );
+            assert!(unique_real_sigs.contains(&exact_fc_sig));
         }
     }
 }
